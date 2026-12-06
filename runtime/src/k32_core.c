@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <sched.h>
 #include <ctype.h>
+#include <pthread.h>
 
 uint32_t tm_create_thread(uint32_t stack_size, uint32_t start, uint32_t param, uint32_t flags, uint32_t *tid_out);
 void tm_exit_thread(uint32_t code);
@@ -39,13 +40,18 @@ static uint32_t g_cmdline_a, g_cmdline_w;
 static const char *g_cmdline = "\"C:\\AssassinsCreed\\ACBSP.exe\"";
 const char *g_win_game_dir = "C:\\AssassinsCreed";
 
+static pthread_mutex_t g_misc_mu = PTHREAD_MUTEX_INITIALIZER;
 static void ensure_cmdline(void) {
-    if (!g_cmdline_a) {
-        const char *extra = getenv("TM_CMDLINE");
-        char buf[1024];
-        snprintf(buf, sizeof buf, "%s%s%s", g_cmdline, extra ? " " : "", extra ? extra : "");
-        g_cmdline_a = tm_gstrdup(buf);
-        g_cmdline_w = tm_gwstrdup_utf8(buf);
+    if (!__atomic_load_n(&g_cmdline_a, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_misc_mu);
+        if (!g_cmdline_a) {
+            const char *extra = getenv("TM_CMDLINE");
+            char buf[1024];
+            snprintf(buf, sizeof buf, "%s%s%s", g_cmdline, extra ? " " : "", extra ? extra : "");
+            g_cmdline_w = tm_gwstrdup_utf8(buf);
+            __atomic_store_n(&g_cmdline_a, tm_gstrdup(buf), __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_misc_mu);
     }
 }
 static void shim_GetCommandLineA(void) { ensure_cmdline(); RET(g_cmdline_a, 0); }
@@ -174,8 +180,14 @@ static void shim_GetStartupInfoA(void) { uint32_t p = ARG(0); memset(G2H(p), 0, 
 /* ------------------------------------------------------------ environment */
 static void shim_GetEnvironmentStringsW(void) {
     static uint32_t env;
-    if (!env) { env = tm_galloc(64); /* empty block: two NULs */ }
-    RET(env, 0);
+    uint32_t e = __atomic_load_n(&env, __ATOMIC_ACQUIRE);
+    if (!e) {
+        pthread_mutex_lock(&g_misc_mu);
+        if (!env) __atomic_store_n(&env, tm_galloc(64), __ATOMIC_RELEASE);
+        e = env;
+        pthread_mutex_unlock(&g_misc_mu);
+    }
+    RET(e, 0);
 }
 static void shim_FreeEnvironmentStringsW(void) { RET(1, 1); }
 static void shim_SetEnvironmentVariableA(void) { RET(1, 2); }
@@ -306,16 +318,20 @@ static void shim_GetSystemTimeAsFileTime(void) { uint64_t t = filetime_now(); me
  * of from the device's boot. TM_TIME_BASE=boot gives the raw monotonic clock.
  * (Diagnostic for now: large absolute values lose precision once code converts them
  * to float.) */
-static uint64_t guest_uptime_ns(void) {
-    static uint64_t origin; static int mode = -1;
+static uint64_t g_uptime_origin;
+static pthread_once_t g_uptime_once = PTHREAD_ONCE_INIT;
+static void uptime_init(void) {
     uint64_t now = tm_now_ns();
-    if (mode < 0) {
-        const char *e = getenv("TM_TIME_BASE");
-        mode = e && !strcmp(e, "boot") ? 0 : 1;
-        origin = mode ? now - 60ull * 1000000000ull : 0;
-        if (origin > now) origin = 0;
-    }
-    return now - origin;
+    const char *e = getenv("TM_TIME_BASE");
+    int mode = e && !strcmp(e, "boot") ? 0 : 1;
+    uint64_t origin = mode ? now - 60ull * 1000000000ull : 0;
+    if (origin > now) origin = 0;
+    g_uptime_origin = origin;
+}
+static uint64_t guest_uptime_ns(void) {
+    pthread_once(&g_uptime_once, uptime_init);
+    uint64_t now = tm_now_ns();
+    return now >= g_uptime_origin ? now - g_uptime_origin : 0;
 }
 uint32_t tm_guest_tick_ms(void) { return (uint32_t)(guest_uptime_ns() / 1000000ull); }   /* what GetTickCount returns */
 static void shim_QueryPerformanceCounter(void) { uint64_t t = guest_uptime_ns() / 100; memcpy(G2H(ARG(0)), &t, 8); RET(1, 1); }
@@ -431,20 +447,32 @@ static uint32_t new_sync(int kind, int manual, int initial, int count, int max) 
 typedef struct { char name[128]; uint32_t h; } named_obj;
 static named_obj g_named[64];
 static int g_nnamed;
-static uint32_t named_lookup(const char *n) {
+static uint32_t named_lookup_locked(const char *n) {
     for (int i = 0; i < g_nnamed; i++) if (!strcmp(g_named[i].name, n)) return g_named[i].h;
     return 0;
 }
-static void named_add(const char *n, uint32_t h) {
-    if (g_nnamed < 64) { snprintf(g_named[g_nnamed].name, 128, "%s", n); g_named[g_nnamed].h = h; g_nnamed++; }
+static uint32_t named_lookup(const char *n) {
+    tm_sync_lock();
+    uint32_t h = named_lookup_locked(n);
+    tm_sync_unlock();
+    return h;
 }
 static uint32_t create_named(const char *name, int kind, int manual, int initial, int count, int max) {
     if (name && *name) {
-        uint32_t h = named_lookup(name);
-        if (h) { tm_set_last_error(ERROR_ALREADY_EXISTS); return tm_handle_dup(h); }
+        tm_sync_lock();
+        uint32_t h = named_lookup_locked(name);
+        if (h) {
+            tm_sync_unlock();
+            tm_set_last_error(ERROR_ALREADY_EXISTS);
+            return tm_handle_dup(h);
+        }
+        h = new_sync(kind, manual, initial, count, max);
+        if (g_nnamed < 64) { snprintf(g_named[g_nnamed].name, 128, "%s", name); g_named[g_nnamed].h = h; g_nnamed++; }
+        tm_sync_unlock();
+        tm_set_last_error(0);
+        return h;
     }
     uint32_t h = new_sync(kind, manual, initial, count, max);
-    if (name && *name) named_add(name, h);
     tm_set_last_error(0);
     return h;
 }
@@ -466,7 +494,7 @@ static void shim_CreateSemaphoreExW(void) { char n[256]; RET(create_named(ARG(3)
 static void shim_SetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
+    tm_sync_lock(); o->signaled = 1; tm_sync_wake_n(o, o->manual_reset ? 0 : 1); tm_sync_unlock();
     RET(1, 1);
 }
 static void shim_ResetEvent(void) {
@@ -478,11 +506,12 @@ static void shim_ResetEvent(void) {
 static void shim_ReleaseSemaphore(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_SEMAPHORE);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 3); }
+    int inc = (int)ARG(1);
     tm_sync_lock();
     int prev = o->count;
-    int ok = o->count + (int)ARG(1) <= o->max_count;
-    if (ok) o->count += (int)ARG(1);
-    tm_sync_wake(o); tm_sync_unlock();
+    int ok = o->count + inc <= o->max_count;
+    if (ok) o->count += inc;
+    tm_sync_wake_n(o, inc > 0 ? inc : 1); tm_sync_unlock();
     if (ARG(2)) wr32(ARG(2), (uint32_t)prev);
     RET(ok, 3);
 }
@@ -491,7 +520,7 @@ static void shim_ReleaseMutex(void) {
     if (!o) RET(0, 1);
     tm_sync_lock();
     int ok = o->owner_tid == tm_thread_id() && o->recursion > 0;
-    if (ok && --o->recursion == 0) { o->owner_tid = 0; o->signaled = 1; tm_sync_wake(o); }
+    if (ok && --o->recursion == 0) { o->owner_tid = 0; o->signaled = 1; tm_sync_wake_n(o, 1); }
     tm_sync_unlock();
     RET(ok, 1);
 }
@@ -595,9 +624,10 @@ static void shim_DuplicateHandle(void) {
 
 /* ------------------------------------------------------------ critical sections
  * CRITICAL_SECTION (24 bytes): DebugInfo, LockCount, RecursionCount,
- * OwningThread, LockSemaphore, SpinCount. Guest threads are serialised by the
- * machine lock, so ownership checks need no atomics; contention waits on the
- * shared condition variable with the machine released. */
+ * OwningThread, LockSemaphore, SpinCount. Uses lock-free atomic CAS on
+ * OwningThread (+12) with atomic waiter count in LockSemaphore (+16), so it
+ * is both zero-syscall on uncontended locks and fully sound under parallel
+ * multi-threaded guest execution as well as cooperative machine-lock mode. */
 static void cs_init(uint32_t cs) { memset(G2H(cs), 0, 24); wr32(cs + 4, 0xFFFFFFFFu); }
 static void shim_InitializeCriticalSection(void) { cs_init(ARG(0)); RET(0, 1); }
 static void shim_InitializeCriticalSectionAndSpinCount(void) { cs_init(ARG(0)); RET(1, 2); }
@@ -605,53 +635,84 @@ static void shim_InitializeCriticalSectionEx(void) { cs_init(ARG(0)); RET(1, 3);
 static void shim_DeleteCriticalSection(void) { RET(0, 1); }
 static void shim_SetCriticalSectionSpinCount(void) { RET(0, 2); }
 
-static uint32_t g_cs_gen;   /* bumped (under the sync mutex) by every final Leave */
+static uint32_t g_cs_gen;   /* bumped (under the sync mutex) by every contended final Leave */
 static void cs_enter(uint32_t cs) {
     uint32_t me = tm_thread_id();
-    uint32_t owner = rd32(cs + 12);
-    if (owner == me) { wr32(cs + 8, rd32(cs + 8) + 1); return; }
-    while (rd32(cs + 12)) {
-        /* Read the generation before giving up the machine, so a Leave that
-         * runs in between is never missed (the sync mutex is held until the
-         * condition wait releases it). */
-        const void *key = G2H(cs);
+    uint32_t *owner_p = (uint32_t *)G2H(cs + 12);
+    uint32_t *wait_p  = (uint32_t *)G2H(cs + 16);
+    if (__atomic_load_n(owner_p, __ATOMIC_RELAXED) == me) {
+        wr32(cs + 8, rd32(cs + 8) + 1);
+        return;
+    }
+    uint32_t zero = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
+        wr32(cs + 8, 1);
+        wr32(cs + 4, 0);
+        return;
+    }
+    const void *key = G2H(cs);
+    for (;;) {
+        zero = 0;
+        if (__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        int won = 0;
+        for (int s = 0; s < 64; s++) {
+            if (__atomic_load_n(owner_p, __ATOMIC_RELAXED) == 0) {
+                zero = 0;
+                if (__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { won = 1; break; }
+            }
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+        if (won) break;
         tm_sync_lock();
+        __atomic_add_fetch(wait_p, 1u, __ATOMIC_SEQ_CST);
+        zero = 0;
+        if (__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_sub_fetch(wait_p, 1u, __ATOMIC_SEQ_CST);
+            tm_sync_unlock();
+            break;
+        }
         uint32_t gen = g_cs_gen;
-        wr32(cs + 16, rd32(cs + 16) + 1);          /* waiter count: Leave only signals a contended section */
         tm_machine_unlock();
         uint64_t start = tm_now_ns();
-        while (g_cs_gen == gen) if (!tm_sync_wait_keys(&key, 1, 50, start)) break;
+        while (g_cs_gen == gen && __atomic_load_n(owner_p, __ATOMIC_ACQUIRE) != 0)
+            if (!tm_sync_wait_keys(&key, 1, 50, start)) break;
+        __atomic_sub_fetch(wait_p, 1u, __ATOMIC_SEQ_CST);
         tm_sync_unlock();
         tm_machine_lock();
-        wr32(cs + 16, rd32(cs + 16) - 1);
     }
-    wr32(cs + 12, me);
     wr32(cs + 8, 1);
     wr32(cs + 4, 0);
 }
 static void shim_EnterCriticalSection(void) { cs_enter(ARG(0)); RET(0, 1); }
 static void shim_TryEnterCriticalSection(void) {
-    uint32_t cs = ARG(0), me = tm_thread_id(), owner = rd32(cs + 12);
-    if (owner == me) { wr32(cs + 8, rd32(cs + 8) + 1); RET(1, 1); }
-    if (owner) RET(0, 1);
-    wr32(cs + 12, me); wr32(cs + 8, 1); wr32(cs + 4, 0);
+    uint32_t cs = ARG(0), me = tm_thread_id();
+    uint32_t *owner_p = (uint32_t *)G2H(cs + 12);
+    if (__atomic_load_n(owner_p, __ATOMIC_RELAXED) == me) { wr32(cs + 8, rd32(cs + 8) + 1); RET(1, 1); }
+    uint32_t zero = 0;
+    if (!__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) RET(0, 1);
+    wr32(cs + 8, 1); wr32(cs + 4, 0);
     RET(1, 1);
 }
 static void shim_LeaveCriticalSection(void) {
     uint32_t cs = ARG(0);
-    if (rd32(cs + 12) != tm_thread_id()) {
-        TM_WARN("LeaveCriticalSection %08X not owned (owner %u) from %08X", cs, rd32(cs + 12), g_cur_func);
+    uint32_t *owner_p = (uint32_t *)G2H(cs + 12);
+    uint32_t *wait_p  = (uint32_t *)G2H(cs + 16);
+    uint32_t owner = __atomic_load_n(owner_p, __ATOMIC_RELAXED);
+    if (owner != tm_thread_id()) {
+        TM_WARN("LeaveCriticalSection %08X not owned (owner %u) from %08X", cs, owner, g_cur_func);
         RET(0, 1);
     }
     uint32_t r = rd32(cs + 8) - 1;
     wr32(cs + 8, r);
     if (!r) {
-        wr32(cs + 12, 0); wr32(cs + 4, 0xFFFFFFFFu);
-        /* Waiters announce themselves in the LockSemaphore field while they still
-         * hold the machine, so an uncontended Leave (nearly all of them, thousands
-         * per frame) takes no lock and wakes nobody. */
+        wr32(cs + 4, 0xFFFFFFFFu);
+        __atomic_store_n(owner_p, 0u, __ATOMIC_SEQ_CST);
         extern int tm_sync_legacy;
-        if (rd32(cs + 16) || tm_sync_legacy > 0) { tm_sync_lock(); g_cs_gen++; tm_sync_wake(G2H(cs)); tm_sync_unlock(); }
+        if (__builtin_expect(__atomic_load_n(wait_p, __ATOMIC_SEQ_CST) != 0 || tm_sync_legacy > 0, 0)) {
+            tm_sync_lock(); g_cs_gen++; tm_sync_wake_n(G2H(cs), 1); tm_sync_unlock();
+        }
     }
     RET(0, 1);
 }
@@ -659,20 +720,22 @@ static void shim_LeaveCriticalSection(void) {
 /* Condition variables (CONDITION_VARIABLE is one pointer) */
 static void shim_InitializeConditionVariable(void) { wr32(ARG(0), 0); RET(0, 1); }
 static void shim_WakeConditionVariable(void) {
-    tm_sync_lock(); wr32(ARG(0), rd32(ARG(0)) + 1); tm_sync_wake(G2H(ARG(0))); tm_sync_unlock(); RET(0, 1);
+    tm_sync_lock(); wr32(ARG(0), rd32(ARG(0)) + 1); tm_sync_wake_n(G2H(ARG(0)), 1); tm_sync_unlock(); RET(0, 1);
 }
 static void shim_SleepConditionVariableCS(void) {
     uint32_t cv = ARG(0), cs = ARG(1), ms = ARG(2);
-    uint32_t gen = rd32(cv);
     uint32_t rec = rd32(cs + 8);
-    /* leave CS fully */
-    wr32(cs + 8, 0); wr32(cs + 12, 0); wr32(cs + 4, 0xFFFFFFFFu);
-    tm_sync_lock(); g_cs_gen++; tm_sync_wake(G2H(cs)); tm_sync_unlock();
+    uint32_t *owner_p = (uint32_t *)G2H(cs + 12);
+    const void *key = G2H(cv);
     uint64_t start = tm_now_ns();
     int signaled = 0;
-    const void *key = G2H(cv);
-    tm_machine_unlock();
     tm_sync_lock();
+    uint32_t gen = rd32(cv);
+    /* leave CS fully under sync lock so WakeConditionVariable cannot slip in before wait */
+    wr32(cs + 8, 0); wr32(cs + 4, 0xFFFFFFFFu);
+    __atomic_store_n(owner_p, 0u, __ATOMIC_SEQ_CST);
+    g_cs_gen++; tm_sync_wake(G2H(cs));
+    tm_machine_unlock();
     for (;;) {
         if (rd32(cv) != gen) { signaled = 1; break; }
         if (!tm_sync_wait_keys(&key, 1, ms, start)) break;
@@ -686,24 +749,45 @@ static void shim_SleepConditionVariableCS(void) {
 }
 
 /* Interlocked SLists (SLIST_HEADER: Next, Depth/Sequence) */
+static pthread_mutex_t g_slist_mu = PTHREAD_MUTEX_INITIALIZER;
 static void shim_InitializeSListHead(void) { wr32(ARG(0), 0); wr32(ARG(0) + 4, 0); RET(0, 1); }
 static void shim_InterlockedPushEntrySList(void) {
-    uint32_t h = ARG(0), e = ARG(1), old = rd32(h);
+    uint32_t h = ARG(0), e = ARG(1);
+    pthread_mutex_lock(&g_slist_mu);
+    uint32_t old = rd32(h);
     wr32(e, old); wr32(h, e); wr16(h + 4, (uint16_t)(rd16(h + 4) + 1));
+    pthread_mutex_unlock(&g_slist_mu);
     RET(old, 2);
 }
 static void shim_InterlockedPopEntrySList(void) {
-    uint32_t h = ARG(0), e = rd32(h);
+    uint32_t h = ARG(0);
+    pthread_mutex_lock(&g_slist_mu);
+    uint32_t e = rd32(h);
     if (e) { wr32(h, rd32(e)); wr16(h + 4, (uint16_t)(rd16(h + 4) - 1)); }
+    pthread_mutex_unlock(&g_slist_mu);
     RET(e, 1);
 }
-/* Interlocked*: the machine lock makes plain read-modify-write atomic for guests */
-static void shim_InterlockedIncrement(void) { uint32_t v = rd32(ARG(0)) + 1; wr32(ARG(0), v); RET(v, 1); }
-static void shim_InterlockedDecrement(void) { uint32_t v = rd32(ARG(0)) - 1; wr32(ARG(0), v); RET(v, 1); }
-static void shim_InterlockedExchange(void) { uint32_t o = rd32(ARG(0)); wr32(ARG(0), ARG(1)); RET(o, 2); }
-static void shim_InterlockedExchangeAdd(void) { uint32_t o = rd32(ARG(0)); wr32(ARG(0), o + ARG(1)); RET(o, 2); }
+/* Interlocked*: real SeqCst hardware atomics for parallel multi-threaded guests */
+static void shim_InterlockedIncrement(void) {
+    uint32_t v = __atomic_add_fetch((uint32_t *)G2H(ARG(0)), 1u, __ATOMIC_SEQ_CST);
+    RET(v, 1);
+}
+static void shim_InterlockedDecrement(void) {
+    uint32_t v = __atomic_sub_fetch((uint32_t *)G2H(ARG(0)), 1u, __ATOMIC_SEQ_CST);
+    RET(v, 1);
+}
+static void shim_InterlockedExchange(void) {
+    uint32_t o = __atomic_exchange_n((uint32_t *)G2H(ARG(0)), ARG(1), __ATOMIC_SEQ_CST);
+    RET(o, 2);
+}
+static void shim_InterlockedExchangeAdd(void) {
+    uint32_t o = __atomic_fetch_add((uint32_t *)G2H(ARG(0)), ARG(1), __ATOMIC_SEQ_CST);
+    RET(o, 2);
+}
 static void shim_InterlockedCompareExchange(void) {
-    uint32_t o = rd32(ARG(0)); if (o == ARG(2)) wr32(ARG(0), ARG(1)); RET(o, 3);
+    uint32_t exp = ARG(2);
+    __atomic_compare_exchange_n((uint32_t *)G2H(ARG(0)), &exp, ARG(1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    RET(exp, 3);
 }
 
 /* ------------------------------------------------------------ threads */

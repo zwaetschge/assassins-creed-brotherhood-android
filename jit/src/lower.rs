@@ -280,6 +280,10 @@ fn compute_function_usage(decoded: &DecodedFunction) -> FunctionUsage {
         {
             writes_flags = true;
         }
+        if ins.has_lock_prefix() {
+            uses_flags = true;
+            writes_flags = true;
+        }
         // External indirect branches may jump into a block that expects flags.
         if matches!(ins.flow_control(), FlowControl::IndirectBranch) {
             uses_flags = true;
@@ -379,9 +383,61 @@ fn compute_live_flags(decoded: &DecodedFunction) -> (HashMap<u32, u32>, u32, boo
                     break;
                 }
                 FlowControl::Return => {
-                    // Preserve arithmetic EFLAGS across RET: some Win32/game helpers and custom
-                    // thunks (e.g. in ACBSP.exe) rely on EFLAGS surviving CALL/RET boundaries.
-                    exits_fn = true;
+                    // Smart dead-at-RET EFLAGS: standard x86-32 C/C++ functions never return
+                    // results in arithmetic EFLAGS, so flushing flags on every RET forces dead
+                    // flag computation (e.g. for `add esp, N; ret`) and entry flag reloads.
+                    // Conservatively preserve EFLAGS across RET for:
+                    //  (1) small asm helpers/thunks (<= 16 instructions total), and
+                    //  (2) any RET block whose last non-ESP flag-writing op is an explicit
+                    //      flag-test/carry/compare instruction (cmp/test/bt/ucomis*/sahf/stc/clc).
+                    let mut keep_flags = decoded.instructions.len() <= 16;
+                    if !keep_flags {
+                        for &bpc in pcs.iter().rev().skip(1) {
+                            let bi = &decoded.instructions[&bpc];
+                            let bm = bi.mnemonic();
+                            if matches!(
+                                bm,
+                                Mnemonic::Cmp
+                                    | Mnemonic::Test
+                                    | Mnemonic::Bt
+                                    | Mnemonic::Bts
+                                    | Mnemonic::Btr
+                                    | Mnemonic::Btc
+                                    | Mnemonic::Comiss
+                                    | Mnemonic::Ucomiss
+                                    | Mnemonic::Comisd
+                                    | Mnemonic::Ucomisd
+                                    | Mnemonic::Fcomi
+                                    | Mnemonic::Fcomip
+                                    | Mnemonic::Fucomi
+                                    | Mnemonic::Fucomip
+                                    | Mnemonic::Sahf
+                                    | Mnemonic::Stc
+                                    | Mnemonic::Clc
+                                    | Mnemonic::Cmc
+                                    | Mnemonic::Popfd
+                                    | Mnemonic::Popf
+                            ) {
+                                keep_flags = true;
+                                break;
+                            }
+                            if matches!(bm, Mnemonic::Add | Mnemonic::Sub)
+                                && bi.op0_kind() == OpKind::Register
+                                && bi.op0_register() == Register::ESP
+                            {
+                                continue;
+                            }
+                            let mod_f = (bi.rflags_written()
+                                | bi.rflags_cleared()
+                                | bi.rflags_set()
+                                | bi.rflags_undefined())
+                                & ALL_ARITH_FLAGS;
+                            if mod_f != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    exits_fn = keep_flags;
                     break;
                 }
                 _ => {
@@ -515,6 +571,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) sig_cmpxchg: cranelift_codegen::ir::SigRef,
     pub(crate) sig_cmpxchg8b: cranelift_codegen::ir::SigRef,
     pub(crate) sig_xadd: cranelift_codegen::ir::SigRef,
+    pub(crate) sig_lock_rmw: cranelift_codegen::ir::SigRef,
     pub(crate) sig_u32_u32: cranelift_codegen::ir::SigRef,
     pub(crate) sig_unimpl: cranelift_codegen::ir::SigRef,
 }
@@ -1263,6 +1320,34 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().return_(&[target_va]);
     }
 
+    fn emit_lock_rmw(
+        &mut self,
+        ea: Value,
+        rhs: Value,
+        sz: u32,
+        op: u32,
+        preserve_flags: bool,
+    ) -> Value {
+        if !preserve_flags {
+            self.flush_eflags_to_cpu();
+        }
+        let szv = self.b.ins().iconst(types::I32, sz as i64);
+        let opv = self.b.ins().iconst(types::I32, op as i64);
+        let gv = self.helper_gv(HelperId::LockRmw);
+        let fptr = self.b.ins().symbol_value(types::I64, gv);
+        let call = self.b.ins().call_indirect(
+            self.sig_lock_rmw,
+            fptr,
+            &[self.cpu, self.mem_base, ea, rhs, szv, opv],
+        );
+        let old = self.b.inst_results(call)[0];
+        if !preserve_flags {
+            self.reload_eflags_from_cpu();
+        }
+        old
+    }
+
+    #[allow(dead_code)]
     fn emit_backedge_yield(&mut self) {
         // Inline fast counter check; only calls C yield every 65,536 backward branches.
         let cnt = self.b.ins().load(types::I32, mf_trusted(), self.cpu, 72); // c_backedges
@@ -1328,10 +1413,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             | Mnemonic::Prefetcht1
             | Mnemonic::Prefetcht2
             | Mnemonic::Prefetchnta
-            | Mnemonic::Lfence
-            | Mnemonic::Mfence
-            | Mnemonic::Sfence
             | Mnemonic::Clflush => Ok(false),
+            Mnemonic::Lfence | Mnemonic::Mfence | Mnemonic::Sfence => {
+                self.b.ins().fence();
+                Ok(false)
+            }
 
             // ---------------- Data Movement ----------------
             Mnemonic::Mov => {
@@ -1364,10 +1450,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Xchg => {
                 let sz = self.op_size(ins, 0);
-                let a = self.read_op_sized(ins, 0, sz);
-                let b = self.read_op_sized(ins, 1, sz);
-                self.write_op_sized(ins, 0, b, sz);
-                self.write_op_sized(ins, 1, a, sz);
+                // x86 XCHG with a memory operand always has implicit LOCK semantics.
+                if ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    let old = self.emit_lock_rmw(ea, b, sz, 7, true);
+                    self.write_op_sized(ins, 1, old, sz);
+                } else if ins.op1_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let a = self.read_op_sized(ins, 0, sz);
+                    let old = self.emit_lock_rmw(ea, a, sz, 7, true);
+                    self.write_op_sized(ins, 0, old, sz);
+                } else {
+                    let a = self.read_op_sized(ins, 0, sz);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    self.write_op_sized(ins, 0, b, sz);
+                    self.write_op_sized(ins, 1, a, sz);
+                }
                 Ok(false)
             }
             Mnemonic::Bswap => {
@@ -1481,6 +1580,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             // ---------------- Integer Arithmetic ----------------
             Mnemonic::Add => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    let _ = self.emit_lock_rmw(ea, b, sz, 0, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let b = self.read_op_sized(ins, 1, sz);
                 let r = self.b.ins().iadd(a, b);
@@ -1501,6 +1606,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Sub => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    let _ = self.emit_lock_rmw(ea, b, sz, 1, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let b = self.read_op_sized(ins, 1, sz);
                 let r = self.b.ins().isub(a, b);
@@ -1535,6 +1646,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Inc => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let one = self.b.ins().iconst(types::I32, 1);
+                    let _ = self.emit_lock_rmw(ea, one, sz, 5, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let one = self.b.ins().iconst(types::I32, 1);
                 let r = self.b.ins().iadd(a, one);
@@ -1544,6 +1661,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Dec => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let one = self.b.ins().iconst(types::I32, 1);
+                    let _ = self.emit_lock_rmw(ea, one, sz, 6, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let one = self.b.ins().iconst(types::I32, 1);
                 let r = self.b.ins().isub(a, one);
@@ -1553,6 +1676,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Neg => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let zero = self.b.ins().iconst(types::I32, 0);
+                    let _ = self.emit_lock_rmw(ea, zero, sz, 8, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let zero = self.b.ins().iconst(types::I32, 0);
                 let r = self.b.ins().isub(zero, a);
@@ -1562,6 +1691,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Not => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let zero = self.b.ins().iconst(types::I32, 0);
+                    let _ = self.emit_lock_rmw(ea, zero, sz, 9, true);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let r = self.b.ins().bnot(a);
                 self.write_op_sized(ins, 0, r, sz);
@@ -1571,6 +1706,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             // ---------------- Bitwise Logic ----------------
             Mnemonic::And => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    let _ = self.emit_lock_rmw(ea, b, sz, 2, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let b = self.read_op_sized(ins, 1, sz);
                 let r = self.b.ins().band(a, b);
@@ -1582,6 +1723,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Or => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    let _ = self.emit_lock_rmw(ea, b, sz, 3, false);
+                    return Ok(false);
+                }
                 let a = self.read_op_sized(ins, 0, sz);
                 let b = self.read_op_sized(ins, 1, sz);
                 let r = self.b.ins().bor(a, b);
@@ -1593,6 +1740,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Mnemonic::Xor => {
                 let sz = self.op_size(ins, 0);
+                if ins.has_lock_prefix() && ins.op0_kind() == OpKind::Memory {
+                    let ea = self.compute_ea32(ins);
+                    let b = self.read_op_sized(ins, 1, sz);
+                    let _ = self.emit_lock_rmw(ea, b, sz, 4, false);
+                    return Ok(false);
+                }
                 let r = if ins.op0_kind() == OpKind::Register
                     && ins.op1_kind() == OpKind::Register
                     && ins.op0_register() == ins.op1_register()
@@ -1994,9 +2147,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 {
                     let target = ins.near_branch_target() as u32;
                     if let Some(&blk) = self.blocks.get(&target) {
-                        if target <= pc {
-                            self.emit_backedge_yield();
-                        }
+                        // True multi-threaded preemptive execution needs no per-backedge yield poll,
+                        // keeping ARM64 caller-saved SIMD/GPR registers live across inner loops.
                         self.b.ins().jump(blk, &[]);
                         return Ok(true);
                     }
@@ -2015,28 +2167,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let cc = Self::mnemonic_cc(m).unwrap();
                 let cond = self.eval_cc_bool(cc);
                 let target = ins.near_branch_target() as u32;
-                let taken_blk = if let Some(&b) = self.blocks.get(&target) {
-                    if target <= pc {
-                        let yield_blk = self.b.create_block();
-                        let not_taken_blk = self.blocks.get(&next_pc).copied();
-                        let fall_blk = not_taken_blk.unwrap_or_else(|| self.b.create_block());
-                        self.b.ins().brif(cond, yield_blk, &[], fall_blk, &[]);
-                        self.b.switch_to_block(yield_blk);
-                        self.b.seal_block(yield_blk);
-                        self.emit_backedge_yield();
-                        self.b.ins().jump(b, &[]);
-                        if not_taken_blk.is_none() {
-                            self.b.switch_to_block(fall_blk);
-                            self.b.seal_block(fall_blk);
-                            let nv = self.b.ins().iconst(types::I32, next_pc as i64);
-                            self.emit_tail(nv);
-                        }
-                        return Ok(true);
-                    }
-                    Some(b)
-                } else {
-                    None
-                };
+                let taken_blk = self.blocks.get(&target).copied();
 
                 let fall_blk = self.blocks.get(&next_pc).copied();
                 match (taken_blk, fall_blk) {
@@ -2221,8 +2352,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         self.write_gpr32(4, nesp);
                     }
                 }
-                // Flush arithmetic EFLAGS at RET so callers/thunks reading post-CALL flags stay exact.
-                self.flush_state_to_cpu(true);
+                // Only flush arithmetic EFLAGS at RET when liveness requires it (small thunks
+                // or explicit flag-returning comparisons); skip for normal C/C++ epilogues.
+                self.flush_state_to_cpu(self.cur_live_flags != 0);
                 self.b.ins().return_(&[ret_va]);
                 Ok(true)
             }
@@ -2579,9 +2711,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let byte_off = self.b.ins().ishl_imm(word_off, if sz == 2 { 1 } else { 2 });
                 ea = self.b.ins().iadd(ea, byte_off);
             }
+            let pos = self.b.ins().band_imm(bit_idx, (bits - 1) as i64);
+            if ins.has_lock_prefix() && m != Mnemonic::Bt {
+                let op = match m {
+                    Mnemonic::Bts => 10,
+                    Mnemonic::Btr => 11,
+                    _ => 12,
+                };
+                let _ = self.emit_lock_rmw(ea, pos, sz, op, false);
+                return;
+            }
             let ptr = self.guest_to_host(ea);
             let val = self.load_mem_sized(ptr, sz);
-            let pos = self.b.ins().band_imm(bit_idx, (bits - 1) as i64);
             let sh = self.b.ins().ushr(val, pos);
             let cf = self.b.ins().band_imm(sh, 1);
             self.b.def_var(self.cf, cf);
@@ -2704,6 +2845,11 @@ pub fn compile_function_for_isa(
         let sig_cmpxchg = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32, types::I32], None);
         let sig_cmpxchg8b = mk_sig(&mut b, &[types::I64, types::I64, types::I32], None);
         let sig_xadd = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32, types::I32], Some(types::I32));
+        let sig_lock_rmw = mk_sig(
+            &mut b,
+            &[types::I64, types::I64, types::I32, types::I32, types::I32, types::I32],
+            Some(types::I32),
+        );
         let sig_u32_u32 = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32], None);
         let sig_unimpl = mk_sig(&mut b, &[types::I64, types::I32, types::I32], None);
 
@@ -2742,6 +2888,7 @@ pub fn compile_function_for_isa(
             sig_cmpxchg,
             sig_cmpxchg8b,
             sig_xadd,
+            sig_lock_rmw,
             sig_u32_u32,
             sig_unimpl,
         };

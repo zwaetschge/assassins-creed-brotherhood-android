@@ -656,6 +656,25 @@ static pthread_mutex_t g_mach_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mach_held;
 static tm_waiter *g_mach_head, *g_mach_tail;
 
+/* True multi-core parallel guest execution (default ON for Lazy JIT where all x86
+ * LOCK/XCHG/fence instructions emit real ARM64 SeqCst atomics; default OFF for AOT
+ * lifted C where LOCK prefixes are plain C). TM_PARALLEL_GUEST=0|1 overrides. */
+static int g_parallel_guest = -1;
+int tm_parallel_guest_enabled(void) {
+    int v = __atomic_load_n(&g_parallel_guest, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    const char *e = getenv("TM_PARALLEL_GUEST");
+#ifdef AC_LAZY_JIT
+    v = !(e && *e == '0');
+#else
+    v = (e && *e == '1');
+#endif
+    __atomic_store_n(&g_parallel_guest, v, __ATOMIC_RELEASE);
+    TM_INFO("guest execution mode: %s (TM_PARALLEL_GUEST=%d)",
+            v ? "parallel multi-core" : "cooperative machine lock", v);
+    return v;
+}
+
 /* Diagnostics (TM_FRAME_LOG, see sc_Present in the bridge): per thread, the time it spent
  * waiting for the machine (kind 0) and inside host file reads (kind 1). */
 static __thread uint64_t t_diag_ns[4];
@@ -670,6 +689,10 @@ uint64_t tm_diag_take(int kind) { uint64_t v = t_diag_ns[kind & 3]; t_diag_ns[ki
 extern int tm_thread_priority(void);
 static void machine_lock_prio(int prio) {
     if (!tm_cpu_bound()) tm_cpu_bind();           /* first guest activity of this host thread */
+    if (__builtin_expect(tm_parallel_guest_enabled(), 1)) {
+        t_holds = 1;
+        return;
+    }
     if (t_holds) tm_fatal("machine lock re-entered");
     pthread_mutex_lock(&g_mach_mu);
     if (!g_mach_held) g_mach_held = 1;
@@ -707,6 +730,10 @@ void tm_machine_lock(void) {
 }
 
 void tm_machine_unlock(void) {
+    if (__builtin_expect(tm_parallel_guest_enabled(), 1)) {
+        t_holds = 0;
+        return;
+    }
     if (!t_holds) tm_fatal("machine lock released without being held");
     t_holds = 0;
     pthread_mutex_lock(&g_mach_mu);
@@ -721,6 +748,17 @@ void tm_machine_unlock(void) {
 }
 
 int tm_machine_yield(void) {
+    if (__builtin_expect(tm_parallel_guest_enabled(), 1)) {
+        static __thread uint32_t t_yield_spin;
+        if ((++t_yield_spin & 7u) != 0) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            return 1;
+        }
+        sched_yield();
+        return 1;
+    }
     /* Only hand over when another guest thread is actually queued for the machine lock.
      * Enqueue with prio -1 so we always let already-waiting threads run before us. */
     if (!t_holds || !g_mach_head) return 0;
@@ -921,15 +959,20 @@ void tm_sync_unlock(void) { pthread_mutex_unlock(&g_sync_mu); }
  * LeaveCriticalSection woke all blocked guest threads (about ten of them, some
  * 2000 times a second each in a race) only for them to go back to sleep. */
 int tm_sync_legacy = -1;          /* TM_SYNC_LEGACY=1 (diagnostics): every wake reaches every waiter, as before */
-void tm_sync_wake(const void *key) {
+void tm_sync_wake_n(const void *key, int max_wakes) {
     if (tm_sync_legacy < 0) { const char *e = getenv("TM_SYNC_LEGACY"); tm_sync_legacy = e && *e == '1'; }
-    if (tm_sync_legacy) key = NULL;
+    if (tm_sync_legacy) { key = NULL; max_wakes = 0; }
+    int woken = 0;
     for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
         int hit = !key || w->nkeys == 0;
         for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == key;
-        if (hit) pthread_cond_signal(&w->cv);
+        if (hit) {
+            pthread_cond_signal(&w->cv);
+            if (max_wakes > 0 && ++woken >= max_wakes) break;
+        }
     }
 }
+void tm_sync_wake(const void *key) { tm_sync_wake_n(key, 0); }
 void tm_sync_broadcast(void) { tm_sync_wake(NULL); }
 
 /* Caller holds the sync mutex. Returns 0 when the timeout expired. Spurious

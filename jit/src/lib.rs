@@ -122,7 +122,8 @@ impl JitEngine {
             return None;
         }
 
-        let ptr = match self.arena.emit(&patched) {
+        // Concurrent-safe W^X emit: never toggles PROT_EXEC off any page with live code.
+        let ptr = match self.arena.emit_live(&patched) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("ac_jit arena_err target=0x{target:08x} err={e}");

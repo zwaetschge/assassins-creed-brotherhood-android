@@ -249,7 +249,8 @@ uint32_t   tm_handle_dup(uint32_t h);
 void tm_sync_lock(void);
 void tm_sync_unlock(void);
 void tm_sync_broadcast(void);
-void tm_sync_wake(const void *key);                 /* wake waiters of one object (NULL: all) */
+void tm_sync_wake(const void *key);                 /* wake all waiters of one object (NULL: all) */
+void tm_sync_wake_n(const void *key, int max_wakes); /* wake up to max_wakes matching waiters (<=0: all) */
 int  tm_sync_wait_keys(const void *const *keys, int nkeys, uint32_t ms_deadline_rel, uint64_t start_ns);
 /* wait on cv with ms timeout (0xFFFFFFFF = infinite); returns 0 on timeout */
 int  tm_sync_wait(uint32_t ms_deadline_rel, uint64_t start_ns);

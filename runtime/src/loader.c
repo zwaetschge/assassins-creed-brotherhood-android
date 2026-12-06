@@ -72,7 +72,9 @@ static int shim_add(const char *dll, const char *name, tm_shim_fn fn) {
     uint32_t h = fnv(r->key) & (HASH_SIZE - 1);
     while (g_shim_hash[h] >= 0) h = (h + 1) & (HASH_SIZE - 1);
     g_shim_hash[h] = (int32_t)g_nshims;
-    return (int)g_nshims++;
+    int idx = (int)g_nshims;
+    __atomic_store_n(&g_nshims, g_nshims + 1, __ATOMIC_RELEASE);
+    return idx;
 }
 
 static void known_add(const char *dll) {
@@ -135,7 +137,8 @@ uint32_t tm_proc_address(const char *dll_in, const char *name) {
 }
 
 const char *tm_import_name(uint32_t va) {
-    if (va >= TM_SHIM_BASE && va < TM_SHIM_BASE + g_nshims * TM_SHIM_STRIDE && (va - TM_SHIM_BASE) % TM_SHIM_STRIDE == 0)
+    uint32_t nshims = __atomic_load_n(&g_nshims, __ATOMIC_ACQUIRE);
+    if (va >= TM_SHIM_BASE && va < TM_SHIM_BASE + nshims * TM_SHIM_STRIDE && (va - TM_SHIM_BASE) % TM_SHIM_STRIDE == 0)
         return g_shims[(va - TM_SHIM_BASE) / TM_SHIM_STRIDE].key;
     if (va >= g_image.iat_lo && va < g_image.iat_hi) return tm_import_name(rd32(va));
     return NULL;
@@ -189,7 +192,8 @@ uintptr_t tm_lookup_import_tagged(uint32_t va) {
 #ifdef AC_LAZY_JIT
 int tm_lookup_import_jit(uint32_t va, tm_shim_fn *out_shim, uint32_t *out_export_va) {
     if (va >= g_image.iat_lo && va < g_image.iat_hi) va = rd32(va);
-    if (va >= TM_SHIM_BASE && va < TM_SHIM_BASE + g_nshims * TM_SHIM_STRIDE && (va - TM_SHIM_BASE) % TM_SHIM_STRIDE == 0) {
+    uint32_t nshims = __atomic_load_n(&g_nshims, __ATOMIC_ACQUIRE);
+    if (va >= TM_SHIM_BASE && va < TM_SHIM_BASE + nshims * TM_SHIM_STRIDE && (va - TM_SHIM_BASE) % TM_SHIM_STRIDE == 0) {
         shim_rec *r = &g_shims[(va - TM_SHIM_BASE) / TM_SHIM_STRIDE];
         if (r->lifted) {
             if (tm_log_level >= TM_LOG_TRACE) tm_log(TM_LOG_TRACE, "-> %s from %08X", r->key, g_cur_func);

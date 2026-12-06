@@ -5,6 +5,9 @@ use crate::cpu::*;
 use crate::mmx::{ac_jit_mmx_op, ac_jit_sse_op};
 use crate::x87::{ac_jit_fp_recenter, ac_jit_x87_op};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
+
+static UNALIGNED_ATOMIC_LOCK: Mutex<()> = Mutex::new(());
 
 /// Stable helper IDs for position-independent relocatable machine code (`cache.rs`).
 #[repr(u16)]
@@ -26,9 +29,10 @@ pub enum HelperId {
     Unimpl = 13,
     MainTableSlots = 14,
     FpRecenter = 15,
+    LockRmw = 16,
 }
 
-pub const HELPER_COUNT: usize = 16;
+pub const HELPER_COUNT: usize = 17;
 
 pub fn helper_address(id: u16) -> Option<u64> {
     let ptr: usize = match id {
@@ -48,6 +52,7 @@ pub fn helper_address(id: u16) -> Option<u64> {
         13 => ac_jit_unimpl as *const () as usize,
         14 => return Some(crate::main_table_slots_addr()),
         15 => ac_jit_fp_recenter as *const () as usize,
+        16 => ac_jit_lock_rmw as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -490,6 +495,7 @@ pub unsafe extern "C" fn ac_jit_lock_cmpxchg(
                     }
                 }
             } else {
+                let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
                 let cur = rd16(mem_base, va);
                 if cur == exp {
                     wr16(mem_base, va, new_val as u16);
@@ -511,6 +517,7 @@ pub unsafe extern "C" fn ac_jit_lock_cmpxchg(
                     }
                 }
             } else {
+                let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
                 let cur = rd32(mem_base, va);
                 if cur == exp {
                     wr32(mem_base, va, new_val);
@@ -543,6 +550,7 @@ pub unsafe extern "C" fn ac_jit_lock_cmpxchg8b(c: *mut RecompCpu, mem_base: usiz
             }
         }
     } else {
+        let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
         let cur = rd64(mem_base, va);
         if cur == exp {
             wr64(mem_base, va, new);
@@ -577,6 +585,7 @@ pub unsafe extern "C" fn ac_jit_lock_xadd(
             if (ptr as usize & 1) == 0 {
                 (&*(ptr as *const AtomicU16)).fetch_add(addend as u16, Ordering::SeqCst) as u32
             } else {
+                let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
                 let v = rd16(mem_base, va);
                 wr16(mem_base, va, v.wrapping_add(addend as u16));
                 v as u32
@@ -586,6 +595,7 @@ pub unsafe extern "C" fn ac_jit_lock_xadd(
             if (ptr as usize & 3) == 0 {
                 (&*(ptr as *const AtomicU32)).fetch_add(addend, Ordering::SeqCst)
             } else {
+                let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
                 let v = rd32(mem_base, va);
                 wr32(mem_base, va, v.wrapping_add(addend));
                 v
@@ -594,6 +604,146 @@ pub unsafe extern "C" fn ac_jit_lock_xadd(
     };
     let fl = add_flags(old, addend, size);
     cpu.c_flag_k = (cpu.c_flag_k & !FLAG_ARITH) | fl;
+    old
+}
+
+fn logic_flags(res: u32, size: u32) -> u32 {
+    let bits = size * 8;
+    let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+    let sign = 1u32 << (bits - 1);
+    let r = res & mask;
+    let mut f = 0u32;
+    if r == 0 {
+        f |= FLAG_ZF;
+    }
+    if (r & sign) != 0 {
+        f |= FLAG_SF;
+    }
+    f |= parity8(r as u8);
+    f
+}
+
+/// General atomic RMW helper for `LOCK ADD/SUB/AND/OR/XOR/INC/DEC/NEG/NOT/BTS/BTR/BTC`
+/// and implicit-lock `XCHG [mem], reg`.
+/// op: 0=Add, 1=Sub, 2=And, 3=Or, 4=Xor, 5=Inc, 6=Dec, 7=Xchg, 8=Neg, 9=Not, 10=Bts, 11=Btr, 12=Btc.
+/// Returns the previous memory value (needed by XCHG) and updates `cpu.c_flag_k` per x86 semantics.
+#[no_mangle]
+pub unsafe extern "C" fn ac_jit_lock_rmw(
+    c: *mut RecompCpu,
+    mem_base: usize,
+    va: u32,
+    rhs: u32,
+    size: u32,
+    op: u32,
+) -> u32 {
+    let cpu = &mut *c;
+    let ptr = g2h(mem_base, va);
+    let bits = size * 8;
+    let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+    let compute = |old: u32| -> u32 {
+        (match op {
+            0 => old.wrapping_add(rhs),
+            1 => old.wrapping_sub(rhs),
+            2 => old & rhs,
+            3 => old | rhs,
+            4 => old ^ rhs,
+            5 => old.wrapping_add(1),
+            6 => old.wrapping_sub(1),
+            7 => rhs,
+            8 => 0u32.wrapping_sub(old),
+            9 => !old,
+            10 => old | (1u32 << (rhs & (bits - 1))),
+            11 => old & !(1u32 << (rhs & (bits - 1))),
+            12 => old ^ (1u32 << (rhs & (bits - 1))),
+            _ => old,
+        }) & mask
+    };
+    let (old, new_val) = match size {
+        1 => {
+            let a = &*(ptr as *const AtomicU8);
+            let mut cur = a.load(Ordering::Relaxed);
+            loop {
+                let nxt = compute(cur as u32) as u8;
+                match a.compare_exchange_weak(cur, nxt, Ordering::SeqCst, Ordering::Relaxed) {
+                    Ok(_) => break (cur as u32, nxt as u32),
+                    Err(v) => cur = v,
+                }
+            }
+        }
+        2 => {
+            if (ptr as usize & 1) == 0 {
+                let a = &*(ptr as *const AtomicU16);
+                let mut cur = a.load(Ordering::Relaxed);
+                loop {
+                    let nxt = compute(cur as u32) as u16;
+                    match a.compare_exchange_weak(cur, nxt, Ordering::SeqCst, Ordering::Relaxed) {
+                        Ok(_) => break (cur as u32, nxt as u32),
+                        Err(v) => cur = v,
+                    }
+                }
+            } else {
+                let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
+                let cur = rd16(mem_base, va) as u32;
+                let nxt = compute(cur);
+                wr16(mem_base, va, nxt as u16);
+                (cur, nxt)
+            }
+        }
+        _ => {
+            if (ptr as usize & 3) == 0 {
+                let a = &*(ptr as *const AtomicU32);
+                let mut cur = a.load(Ordering::Relaxed);
+                loop {
+                    let nxt = compute(cur);
+                    match a.compare_exchange_weak(cur, nxt, Ordering::SeqCst, Ordering::Relaxed) {
+                        Ok(_) => break (cur, nxt),
+                        Err(v) => cur = v,
+                    }
+                }
+            } else {
+                let _g = UNALIGNED_ATOMIC_LOCK.lock().unwrap();
+                let cur = rd32(mem_base, va);
+                let nxt = compute(cur);
+                wr32(mem_base, va, nxt);
+                (cur, nxt)
+            }
+        }
+    };
+    match op {
+        0 => {
+            let fl = add_flags(old, rhs, size);
+            cpu.c_flag_k = (cpu.c_flag_k & !FLAG_ARITH) | fl;
+        }
+        1 => {
+            let fl = sub_flags(old, rhs, size);
+            cpu.c_flag_k = (cpu.c_flag_k & !FLAG_ARITH) | fl;
+        }
+        2 | 3 | 4 => {
+            let fl = logic_flags(new_val, size);
+            cpu.c_flag_k = (cpu.c_flag_k & !FLAG_ARITH) | fl;
+        }
+        5 => {
+            let fl = add_flags(old, 1, size) & !FLAG_CF;
+            cpu.c_flag_k = (cpu.c_flag_k & !(FLAG_ARITH & !FLAG_CF)) | fl;
+        }
+        6 => {
+            let fl = sub_flags(old, 1, size) & !FLAG_CF;
+            cpu.c_flag_k = (cpu.c_flag_k & !(FLAG_ARITH & !FLAG_CF)) | fl;
+        }
+        8 => {
+            let fl = sub_flags(0, old, size);
+            cpu.c_flag_k = (cpu.c_flag_k & !FLAG_ARITH) | fl;
+        }
+        10 | 11 | 12 => {
+            let bit = (old >> (rhs & (bits - 1))) & 1;
+            if bit != 0 {
+                cpu.c_flag_k |= FLAG_CF;
+            } else {
+                cpu.c_flag_k &= !FLAG_CF;
+            }
+        }
+        _ => {} // 7=Xchg, 9=Not preserve EFLAGS
+    }
     old
 }
 

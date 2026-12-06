@@ -12,6 +12,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <pthread.h>
+
+static pthread_mutex_t g_acb_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ------------------------------------------------------------ kernel32 */
 static void shim_DisableThreadLibraryCalls(void) { RET(1, 1); }
@@ -100,29 +103,38 @@ static acb_iocp *iocp_of(uint32_t h) {
 /* CreateIoCompletionPort(FileHandle, ExistingCompletionPort, CompletionKey, NumberOfConcurrentThreads) */
 static void shim_CreateIoCompletionPort(void) {
     uint32_t file = ARG(0), existing = ARG(1), key = ARG(2);
+    pthread_mutex_lock(&g_acb_mu);
     if (existing) {
         acb_iocp *p = iocp_of(existing);
-        if (!p) { tm_set_last_error(6); RET(0, 4); }
+        if (!p) { pthread_mutex_unlock(&g_acb_mu); tm_set_last_error(6); RET(0, 4); }
         if (file && file != 0xFFFFFFFFu) p->key = key;
+        pthread_mutex_unlock(&g_acb_mu);
         RET(existing, 4);
     }
     for (int i = 0; i < ACB_IOCP_MAX; i++) if (!g_iocp[i].used) {
         g_iocp[i].used = 1; g_iocp[i].key = key;
+        pthread_mutex_unlock(&g_acb_mu);
         TM_INFO("CreateIoCompletionPort -> port %d", i);
         RET(0x4E000000u + (uint32_t)i, 4);
     }
+    pthread_mutex_unlock(&g_acb_mu);
     tm_set_last_error(8); RET(0, 4);
 }
 /* GetQueuedCompletionStatus(port, &bytes, &key, &ov, ms): no work ever completes here. */
 static void shim_GetQueuedCompletionStatus(void) {
+    pthread_mutex_lock(&g_acb_mu);
     acb_iocp *p = iocp_of(ARG(0));
+    uint32_t key = p ? p->key : 0;
+    pthread_mutex_unlock(&g_acb_mu);
     if (!p) { tm_set_last_error(6); if (ARG(3)) wr32(ARG(3), 0); RET(0, 5); }
     if (ARG(1)) wr32(ARG(1), 0);
-    if (ARG(2)) wr32(ARG(2), p->key);
+    if (ARG(2)) wr32(ARG(2), key);
     if (ARG(3)) wr32(ARG(3), 0);
     uint32_t ms = ARG(4);
     if (!ms || ms > 4) ms = 4;
+    TM_BLOCKING_BEGIN();
     usleep(ms * 1000u);
+    TM_BLOCKING_END();
     tm_set_last_error(258);   /* WAIT_TIMEOUT */
     RET(0, 5);
 }
@@ -250,12 +262,19 @@ static uint32_t reg_open(uint32_t root, const char *sub, uint32_t out) {
     return 0;
 }
 static void shim_RegOpenKeyExA(void) {
-    RET(reg_open(ARG(0), ARGS(1) ? ARGS(1) : "", ARG(4)), 5);
+    pthread_mutex_lock(&g_acb_mu);
+    uint32_t r = reg_open(ARG(0), ARGS(1) ? ARGS(1) : "", ARG(4));
+    pthread_mutex_unlock(&g_acb_mu);
+    RET(r, 5);
 }
 static void shim_RegCreateKeyA(void) {
-    RET(reg_open(ARG(0), ARGS(1) ? ARGS(1) : "", ARG(2)), 3);
+    pthread_mutex_lock(&g_acb_mu);
+    uint32_t r = reg_open(ARG(0), ARGS(1) ? ARGS(1) : "", ARG(2));
+    pthread_mutex_unlock(&g_acb_mu);
+    RET(r, 3);
 }
 static void shim_RegQueryValueExA(void) {
+    pthread_mutex_lock(&g_acb_mu);
     reg_load();
     uint32_t h = ARG(0), type = ARG(3), data = ARG(4), cb = ARG(5);
     reg_key *k = reg_key_of(h);
@@ -263,46 +282,51 @@ static void shim_RegQueryValueExA(void) {
     reg_val *v = NULL;
     if (k) for (int i = REG_MAX_VALS - 1; i >= 0; i--)
         if (g_regv[i].used && !strcasecmp(g_regv[i].path, k->path) && !strcasecmp(g_regv[i].name, n)) { v = &g_regv[i]; break; }
-    if (!v) { TM_INFO("RegQueryValueExA(%s) -> (absent)", n); RET(2, 6); }
+    if (!v) { pthread_mutex_unlock(&g_acb_mu); TM_INFO("RegQueryValueExA(%s) -> (absent)", n); RET(2, 6); }
     if (type) wr32(type, v->type);
-    if (!data) { if (cb) wr32(cb, v->len); RET(0, 6); }
-    if (!cb || rd32(cb) < v->len) { if (cb) wr32(cb, v->len); RET(234, 6); }
+    if (!data) { if (cb) wr32(cb, v->len); pthread_mutex_unlock(&g_acb_mu); RET(0, 6); }
+    if (!cb || rd32(cb) < v->len) { if (cb) wr32(cb, v->len); pthread_mutex_unlock(&g_acb_mu); RET(234, 6); }
     memcpy(G2H(data), v->data, v->len);
     if (cb) wr32(cb, v->len);
+    pthread_mutex_unlock(&g_acb_mu);
     RET(0, 6);
 }
 static void shim_RegSetValueExA(void) {
+    pthread_mutex_lock(&g_acb_mu);
     reg_load();
     uint32_t h = ARG(0), type = ARG(3), data = ARG(4), cb = ARG(5);
     reg_key *k = reg_key_of(h);
-    if (!k) { tm_set_last_error(6); RET(6, 6); }
+    if (!k) { pthread_mutex_unlock(&g_acb_mu); tm_set_last_error(6); RET(6, 6); }
     const char *n = ARGS(1) ? ARGS(1) : "";
     if (cb > sizeof g_regv[0].data) cb = sizeof g_regv[0].data;
     reg_val *v = NULL;
     for (int i = 0; i < REG_MAX_VALS; i++)
         if (g_regv[i].used && !strcasecmp(g_regv[i].path, k->path) && !strcasecmp(g_regv[i].name, n)) { v = &g_regv[i]; break; }
     if (!v) for (int i = REG_MAX_VALS - 1; i >= 0; i--) if (!g_regv[i].used) { v = &g_regv[i]; v->used = 1; snprintf(v->path, sizeof v->path, "%s", k->path); snprintf(v->name, sizeof v->name, "%s", n); break; }
-    if (!v) { tm_set_last_error(8); RET(8, 6); }
+    if (!v) { pthread_mutex_unlock(&g_acb_mu); tm_set_last_error(8); RET(8, 6); }
     v->type = type; v->len = cb;
     if (data && cb) memcpy(v->data, G2H(data), cb);
     reg_flush();
+    pthread_mutex_unlock(&g_acb_mu);
     RET(0, 6);
 }
 static void shim_RegDeleteKeyA(void) {
+    pthread_mutex_lock(&g_acb_mu);
     reg_load();
     uint32_t root = ARG(0);
     const char *sub = ARGS(1) ? ARGS(1) : "";
     const char *rn = reg_root_name(root);
     char full[REG_PATH];
     if (rn) snprintf(full, sizeof full, "%s\\%s", rn, sub);
-    else { reg_key *k = reg_key_of(root); if (!k) { tm_set_last_error(6); RET(6, 2); } snprintf(full, sizeof full, "%s\\%s", k->path, sub); }
+    else { reg_key *k = reg_key_of(root); if (!k) { pthread_mutex_unlock(&g_acb_mu); tm_set_last_error(6); RET(6, 2); } snprintf(full, sizeof full, "%s\\%s", k->path, sub); }
     size_t l = strlen(full);
     for (int i = 0; i < REG_MAX_VALS; i++)
         if (g_regv[i].used && !strncasecmp(g_regv[i].path, full, l)) g_regv[i].used = 0;
     reg_flush();
+    pthread_mutex_unlock(&g_acb_mu);
     RET(0, 2);
 }
-static void shim_RegCloseKey(void) { reg_key *k = reg_key_of(ARG(0)); if (k) k->used = 0; RET(0, 1); }
+static void shim_RegCloseKey(void) { pthread_mutex_lock(&g_acb_mu); reg_key *k = reg_key_of(ARG(0)); if (k) k->used = 0; pthread_mutex_unlock(&g_acb_mu); RET(0, 1); }
 
 /* ------------------------------------------------------------ shell32 */
 /* csidl -> path, as the shared runtime's ANSI/W versions map it */

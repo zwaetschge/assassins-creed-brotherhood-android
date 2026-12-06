@@ -199,6 +199,45 @@ impl WxArena {
         Ok(dst)
     }
 
+    /// Concurrent-safe W^X emit for multi-threaded execution: always allocates on an unused
+    /// page so no live thread executing earlier JIT code can ever hit a temporary RW transition.
+    pub fn emit_live(&self, code: &[u8]) -> Result<*const u8, String> {
+        if code.is_empty() {
+            return Err("empty machine code".into());
+        }
+        let mut slabs = self.slabs.lock().unwrap();
+        let need = (code.len() + self.page_size - 1) & !(self.page_size - 1);
+        let can_fit = slabs
+            .last()
+            .map(|s| {
+                let aligned = (s.used + self.page_size - 1) & !(self.page_size - 1);
+                aligned + need <= s.len
+            })
+            .unwrap_or(false);
+        if !can_fit {
+            let slab = self.alloc_slab(need)?;
+            slabs.push(slab);
+        }
+        let slab = slabs.last_mut().unwrap();
+        let start_off = (slab.used + self.page_size - 1) & !(self.page_size - 1);
+        let dst = unsafe { slab.base.add(start_off) };
+        if unsafe { libc::mprotect(dst as *mut _, need, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+            return Err("mprotect RW failed".into());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            if need > code.len() {
+                ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+            }
+        }
+        if unsafe { libc::mprotect(dst as *mut _, need, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+            return Err("mprotect RX failed".into());
+        }
+        clear_icache(dst, code.len());
+        slab.used = start_off + need;
+        Ok(dst)
+    }
+
     /// Batch-emit many cached code blobs while keeping each newly allocated slab RW until full,
     /// cutting warm-cache startup `mprotect` syscalls from ~50,000 down to ~10.
     pub fn emit_batch(&self, items: &[&[u8]]) -> Result<Vec<*const u8>, String> {

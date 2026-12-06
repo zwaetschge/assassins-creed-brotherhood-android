@@ -24,6 +24,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
 
 char g_game_dir[1024], g_user_dir[1024], g_temp_dir[1024];
 static char g_cwd_win[512] = "C:\\AssassinsCreed";
@@ -664,7 +665,7 @@ static void shim_GetPrivateProfileStringA(void) {
     char host[2048]; tm_path_to_host(file, host, sizeof host);
     FILE *fp = fopen(host, "r");
     char line[1024], cur[256] = "";
-    const char *val = NULL; static char found[1024];
+    const char *val = NULL; char found[1024];
     if (fp && sec && key) {
         while (fgets(line, sizeof line, fp)) {
             char *s = line; while (isspace((unsigned char)*s)) s++;
@@ -803,16 +804,21 @@ static int ini_key(const char *s, char *key, size_t kc, char *val, size_t vc) {
     const char *v = eq + 1; while (isspace((unsigned char)*v)) v++;
     snprintf(val, vc, "%s", v); return 1;
 }
+static pthread_mutex_t g_ini_mu = PTHREAD_MUTEX_INITIALIZER;
 static void shim_GetPrivateProfileIntA(void) {
     static char lines[2048][1024];
+    pthread_mutex_lock(&g_ini_mu);
     int n = ini_load(ARGS(3), lines, 2048), def = (int)ARG(2);
     char cur[256] = "", k[256], v[768];
+    uint32_t res = (uint32_t)def;
     for (int i = 0; i < n; i++) {
         if (ini_is_section(lines[i], cur, sizeof cur)) continue;
-        if (ARGS(0) && ARGS(1) && !strcasecmp(cur, ARGS(0)) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, ARGS(1)))
-            RET((uint32_t)strtol(v, NULL, 0), 4);
+        if (ARGS(0) && ARGS(1) && !strcasecmp(cur, ARGS(0)) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, ARGS(1))) {
+            res = (uint32_t)strtol(v, NULL, 0); break;
+        }
     }
-    RET((uint32_t)def, 4);
+    pthread_mutex_unlock(&g_ini_mu);
+    RET(res, 4);
 }
 /* double-NUL-terminated list writer */
 static uint32_t put_multi(uint32_t buf, uint32_t cap, const char *items, uint32_t len) {
@@ -822,12 +828,16 @@ static uint32_t put_multi(uint32_t buf, uint32_t cap, const char *items, uint32_
 }
 static void shim_GetPrivateProfileSectionNamesA(void) {
     static char lines[2048][1024]; static char out[65536];
+    pthread_mutex_lock(&g_ini_mu);
     int n = ini_load(ARGS(2), lines, 2048); uint32_t o = 0; char cur[256];
     for (int i = 0; i < n; i++) if (ini_is_section(lines[i], cur, sizeof cur)) { size_t l = strlen(cur) + 1; if (o + l < sizeof out) { memcpy(out + o, cur, l); o += (uint32_t)l; } }
-    RET(put_multi(ARG(0), ARG(1), out, o), 3);
+    uint32_t r = put_multi(ARG(0), ARG(1), out, o);
+    pthread_mutex_unlock(&g_ini_mu);
+    RET(r, 3);
 }
 static void shim_GetPrivateProfileSectionA(void) {
     static char lines[2048][1024]; static char out[65536];
+    pthread_mutex_lock(&g_ini_mu);
     int n = ini_load(ARGS(3), lines, 2048); uint32_t o = 0; char cur[256] = "", k[256], v[768];
     for (int i = 0; i < n; i++) {
         if (ini_is_section(lines[i], cur, sizeof cur)) continue;
@@ -835,16 +845,19 @@ static void shim_GetPrivateProfileSectionA(void) {
             int l = snprintf(out + o, sizeof out - o, "%s=%s", k, v) + 1; if (o + (uint32_t)l < sizeof out) o += (uint32_t)l;
         }
     }
-    RET(put_multi(ARG(1), ARG(2), out, o), 4);
+    uint32_t r = put_multi(ARG(1), ARG(2), out, o);
+    pthread_mutex_unlock(&g_ini_mu);
+    RET(r, 4);
 }
 /* The writer behind WritePrivateProfileStringA/W: rewrite the file with the key set,
  * the section added when it is missing, a NULL value deleting it. */
 static int ini_write(const char *sec, const char *key, const char *val, const char *file) {
     static char lines[2048][1024];
     if (!sec || !file) return 1;
+    pthread_mutex_lock(&g_ini_mu);
     int n = ini_load(file, lines, 2048);
     char host[2048]; tm_path_to_host(file, host, sizeof host); mkdirs_parent(host);
-    FILE *fp = fopen(host, "w"); if (!fp) { tm_set_last_error(5); return 0; }
+    FILE *fp = fopen(host, "w"); if (!fp) { pthread_mutex_unlock(&g_ini_mu); tm_set_last_error(5); return 0; }
     char cur[256] = "", k[256], v[768]; int in_sec = 0, done = 0, sec_seen = 0;
     for (int i = 0; i < n; i++) {
         char name[256];
@@ -862,6 +875,7 @@ static int ini_write(const char *sec, const char *key, const char *val, const ch
     }
     if (!done && key && val) { if (!sec_seen || !in_sec) fprintf(fp, "[%s]\n", sec); fprintf(fp, "%s=%s\n", key, val); }
     fclose(fp);
+    pthread_mutex_unlock(&g_ini_mu);
     return 1;
 }
 static void shim_WritePrivateProfileStringA(void) {
@@ -879,11 +893,13 @@ static void shim_GetPrivateProfileStringW(void) {
     if (ARG(5)) tm_w2u(ARG(5), file, sizeof file);
     uint32_t buf = ARG(3), n = ARG(4);
     char cur[256] = "", k[256], v[768];
+    pthread_mutex_lock(&g_ini_mu);
     int ln = ini_load(file, lines, 2048), found_val = 0;
     for (int i = 0; i < ln; i++) {
         if (ini_is_section(lines[i], cur, sizeof cur)) continue;
         if (!strcasecmp(cur, sec) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, key)) { snprintf(def, sizeof def, "%s", v); found_val = 1; break; }
     }
+    pthread_mutex_unlock(&g_ini_mu);
     if (!found_val && !strcasecmp(sec, "Input") && !strcasecmp(key, "SelectedInput")) {
         uint8_t st[16]; const char *pref = getenv("AC_INPUT");
         if (!(pref && !strcasecmp(pref, "keyboard")) && tm_input_pad_get_slot(0, st))
@@ -904,22 +920,27 @@ static void shim_GetPrivateProfileIntW(void) {
     if (ARG(0)) tm_w2u(ARG(0), sec, sizeof sec);
     if (ARG(1)) tm_w2u(ARG(1), key, sizeof key);
     if (ARG(3)) tm_w2u(ARG(3), file, sizeof file);
+    pthread_mutex_lock(&g_ini_mu);
     int dflt = (int)ARG(2), ln = ini_load(file, lines, 2048);
     char cur[256] = "", k[256], v[768];
+    uint32_t res = (uint32_t)dflt;
     for (int i = 0; i < ln; i++) {
         if (ini_is_section(lines[i], cur, sizeof cur)) continue;
-        if (!strcasecmp(cur, sec) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, key))
-            RET((uint32_t)strtol(v, NULL, 0), 4);
+        if (!strcasecmp(cur, sec) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, key)) {
+            res = (uint32_t)strtol(v, NULL, 0); break;
+        }
     }
-    RET((uint32_t)dflt, 4);
+    pthread_mutex_unlock(&g_ini_mu);
+    RET(res, 4);
 }
 static void shim_GetPrivateProfileSectionNamesW(void) {
     static char lines[2048][1024];
     char file[2048] = "";
     if (ARG(2)) tm_w2u(ARG(2), file, sizeof file);
-    int n = ini_load(file, lines, 2048);
     uint32_t buf = ARG(0), cap = ARG(1);
     static uint16_t wbuf[32768];
+    pthread_mutex_lock(&g_ini_mu);
+    int n = ini_load(file, lines, 2048);
     int wn = 0;
     char cur[256];
     for (int i = 0; i < n; i++) if (ini_is_section(lines[i], cur, sizeof cur)) {
@@ -929,6 +950,7 @@ static void shim_GetPrivateProfileSectionNamesW(void) {
     wbuf[wn++] = 0;
     uint32_t nchars = (uint32_t)wn < cap ? (uint32_t)wn : cap;
     for (uint32_t i = 0; i < nchars; i++) wr16(buf + 2 * i, wbuf[i]);
+    pthread_mutex_unlock(&g_ini_mu);
     RET(nchars, 3);
 }
 static void shim_WritePrivateProfileStringW(void) {

@@ -36,7 +36,7 @@
     <string name="set_gfx">"Qualité graphique"</string>
     <string name="set_gfx_vals">"Réglages du jeu|Élevée|Moyenne|Basse (performances)"</string>
     <string name="set_fps">"Images par seconde"</string>
-    <string name="set_fps_vals">"30 fps (recommandé, comme l\'original)|60 fps (varie dans les foules)"</string>
+    <string name="set_fps_vals">"60 fps (recommandé)|30 fps (économie d\'énergie)"</string>
     <string name="set_touch">"Commandes tactiles"</string>
     <string name="set_touch_vals">"automatique (sans manette)|toujours|désactivées"</string>
     <string name="set_log">"Journal au démarrage"</string>

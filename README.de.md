@@ -42,15 +42,15 @@ Verbindung zu Ubisoft oder Valve.
 
 ## Status & Leistung
 
-**v0.1.12** — live verifiziert über Intros (`binkw32.dll`), Animus-Titelbildschirm, Hauptmenü,
-Profilerstellung, Spielstände, Audio, Touch-/Gamepad-Steuerung und spielbare 3D-Szenen
-(`MASS EXODUS`, Grafikqualität *Hoch*) auf zwei ARM64-Android-Geräten:
+**v0.1.14** — live verifiziert über Intros (`binkw32.dll`), Animus-Titelbildschirm, Hauptmenü,
+Profilerstellung, Spielstände, Audio, native XInput-Xbox-360-HUD-Symbole und spielbare 3D-Open-World-Szenen
+(`MASS EXODUS`, Rom-Innenhof mit Menschenmengen, Grafikqualität *Hoch*) auf ARM64-Android-Geräten:
 
-| Gerät | Auflösung (`AC_RESOLUTION`) | Render-Auflösung | Experten-AOT (`0.1.12`) | Clean-Room Lazy JIT (`0.1.12-lazy`) |
+| Gerät | Szene / Modus (`AC_RESOLUTION`) | Render-Auflösung | Experten-AOT (`0.1.12`) | Clean-Room Lazy JIT (`0.1.14-lazy`) |
 | --- | --- | --- | --- | --- |
-| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | `Nativ` (60-fps-Limit) | `1920×1080` | **60,0 fps stabil** | **60,0 fps stabil** (`16,5 ms`) |
-| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | `Nativ` (ohne Limit) | `1920×1080` | **92,3–94,1 fps** (`10,5–10,7 ms`) | **70,1–70,9 fps** (`13,9–14,1 ms`) |
-| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `720p (Ausgewogen)` | `1154×720` | **30,1–33,5 fps** (`29,3–32,6 ms`) | **26,7–27,8 fps** (`35,5–37,0 ms`) |
+| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | Open World, `Nativ` (Standard 60-fps-Limit) | `1920×1080` | **60,0 fps stabil** | **60,0 fps stabil** (`p50=16,7 ms, p99=17,4 ms`) |
+| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | Open World, `Nativ` (ohne Limit) | `1920×1080` | **92,3–94,1 fps** (Gruft) | **72,5–73,3 fps** (`13,5 ms`, **2,55×** ggü. `0.1.13`) |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `720p (Ausgewogen)` | `1154×720` | **30,1–33,5 fps** (`29,3–32,6 ms`) | **26,7–27,8 fps** (`0.1.12-lazy` Basis) |
 | **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `900p` | `1442×900` | **24,5–26,4 fps** (`37,2–40,1 ms`) | — |
 | **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `Nativ` | `2960×1848` | **19,6 fps** (GPU-Fillrate-Limit bei 5,47 MP) | — |
 

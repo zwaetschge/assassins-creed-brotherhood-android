@@ -51,12 +51,13 @@ static std::atomic<uint32_t> g_presents{0};
 static std::atomic<int> g_max_fps{0};
 static std::mutex g_pause_mu;
 static std::condition_variable g_pause_cv;
-static bool g_paused = false;
+static std::atomic<bool> g_paused{false};
 /* Frame timing (every 5 s, AC_FRAME_LOG=0 turns it off): frames, time from the end of one Present
  * to the start of the next (the game's CPU work + all other D3D calls) and time inside Present
  * (DXVK submission + waiting for a swap-chain image / vsync). */
 static uint64_t ft_now() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-static uint64_t ft_prev_end, ft_start, ft_cpu, ft_present, ft_win_start; static uint32_t ft_frames;
+static uint64_t ft_work_start, ft_prev_present, ft_start, ft_cpu, ft_present, ft_win_start; static uint32_t ft_frames;
+static uint32_t ft_dts[1024]; static uint32_t ft_dt_n;
 #ifdef __ANDROID__
 /* Android ADPF (APerformanceHintManager, API 31+, resolved via dlsym so API 29 stays supported):
  * tells the SoC PowerHAL our frame budget (16.67 ms at 60 fps) and actual CPU work time per frame
@@ -96,10 +97,11 @@ static void adpf_report(uint64_t work_ns, int target_fps) {
 #endif
 static void before_present() {
     ft_start = ft_now();
+    if (!g_paused.load(std::memory_order_acquire)) return;
     std::unique_lock<std::mutex> lk(g_pause_mu);
-    if (!g_paused) return;
+    if (!g_paused.load(std::memory_order_relaxed)) return;
     TM_BLOCKING_BEGIN();
-    g_pause_cv.wait(lk, [] { return !g_paused; });
+    g_pause_cv.wait(lk, [] { return !g_paused.load(std::memory_order_relaxed); });
     lk.unlock();
     TM_BLOCKING_END();
 }
@@ -109,21 +111,32 @@ static void after_present() {
     {
         static int on = -1; if (on < 0) { const char* e = getenv("AC_FRAME_LOG"); on = !(e && *e == '0'); }
         uint64_t end = ft_now();
-        if (ft_prev_end) {
-            last_cpu_ns = (ft_start > ft_prev_end) ? (ft_start - ft_prev_end) : 0;
+        if (ft_prev_present) {
+            last_cpu_ns = (ft_work_start && ft_start > ft_work_start) ? (ft_start - ft_work_start) : 0;
+            uint64_t dt_ns = (end > ft_prev_present) ? (end - ft_prev_present) : 0;
+            if (ft_dt_n < 1024) ft_dts[ft_dt_n++] = (uint32_t)(dt_ns / 1000ull); /* microseconds */
             ft_cpu += last_cpu_ns; ft_present += end - ft_start; ft_frames++;
         }
         if (!ft_win_start) ft_win_start = end;
         if (on && end - ft_win_start >= 5000000000ull && ft_frames) {
             double s = (end - ft_win_start) / 1e9;
-            TM_INFO("frames: %.1f fps, game+D3D %.1f ms, Present %.1f ms per frame", ft_frames / s, ft_cpu / 1e6 / ft_frames, ft_present / 1e6 / ft_frames);
+            double p50 = 0, p95 = 0, p99 = 0, pmax = 0;
+            if (ft_dt_n > 0) {
+                std::sort(ft_dts, ft_dts + ft_dt_n);
+                p50 = ft_dts[ft_dt_n / 2] / 1000.0;
+                p95 = ft_dts[(ft_dt_n * 95) / 100] / 1000.0;
+                p99 = ft_dts[(ft_dt_n * 99) / 100] / 1000.0;
+                pmax = ft_dts[ft_dt_n - 1] / 1000.0;
+            }
+            TM_INFO("frames: %.1f fps, game+D3D %.1f ms, Present %.1f ms per frame (p50=%.1f p95=%.1f p99=%.1f max=%.1f ms)",
+                    ft_frames / s, ft_cpu / 1e6 / ft_frames, ft_present / 1e6 / ft_frames, p50, p95, p99, pmax);
             uint64_t lns, lin, lout; uint32_t lk, lsh;
             acBridgeLockStats(&lns, &lin, &lout, &lk, &lsh);
             TM_INFO("buffer locks: %.0f per frame (%.0f shadowed), copied in %.1f KB, out %.1f KB, %.2f ms per frame", double(lk) / ft_frames,
                     double(lsh) / ft_frames, lin / 1024.0 / ft_frames, lout / 1024.0 / ft_frames, lns / 1e6 / ft_frames);
-            ft_cpu = ft_present = 0; ft_frames = 0; ft_win_start = end;
+            ft_cpu = ft_present = 0; ft_frames = 0; ft_dt_n = 0; ft_win_start = end;
         }
-        ft_prev_end = end;
+        ft_prev_present = end;
     }
     static int fps = -1;
     if (fps < 0) { const char* e = getenv("TM_MAX_FPS"); fps = e ? atoi(e) : 0; if (g_max_fps.load() <= 0) g_max_fps = fps; }
@@ -132,7 +145,7 @@ static void after_present() {
     if (last_cpu_ns > 0) adpf_report(last_cpu_ns, limit);
 #endif
     static int vsync = -1; if (vsync < 0) { const char* e = getenv("AC_VSYNC"); vsync = e && *e == '1'; }
-    if (limit <= 0 || (vsync && limit >= 60)) { tm_machine_yield(); return; }  /* vsync paces 60 fps itself; 30 fps adds the limiter */
+    if (limit <= 0 || (vsync && limit >= 60)) { ft_work_start = ft_now(); tm_machine_yield(); return; }  /* vsync paces 60 fps itself; 30 fps adds the limiter */
     using clk = std::chrono::steady_clock;
     static clk::time_point next = clk::now();
     auto period = std::chrono::nanoseconds(1000000000ll / limit);
@@ -141,12 +154,13 @@ static void after_present() {
     if (next < now - period) next = now;          /* far behind: do not try to catch up */
     if (next > now) { TM_BLOCKING_BEGIN(); std::this_thread::sleep_until(next); TM_BLOCKING_END(); }
     else tm_machine_yield();
+    ft_work_start = ft_now();
 }
 extern "C" uint32_t tm_gfx_present_count(void) { return g_presents.load(); }
 extern "C" void tm_gfx_set_max_fps(int fps) { g_max_fps = fps; }
 extern "C" void tm_wsi_pause(int paused, int wait_ms) {
     (void)wait_ms;
-    { std::lock_guard<std::mutex> lk(g_pause_mu); g_paused = paused != 0; }
+    { std::lock_guard<std::mutex> lk(g_pause_mu); g_paused.store(paused != 0, std::memory_order_release); }
     g_pause_cv.notify_all();
 }
 
@@ -244,6 +258,13 @@ static __attribute__((noinline, cold)) void call_bridge_slow(uint32_t kind, uint
     const bool present = (kind == 2 && method == 17) || (kind == 13 && method == 3);
     if (g_trace < 0) { const char* e = getenv("AC_D3D_TRACE"); g_trace = e ? atoi(e) : 0; }
     if (present) { trace_frame(); dump_check_present(); before_present(); }
+    else if (g_paused.load(std::memory_order_acquire) && kind == 2 && (method == 3 || method == 16)) {
+        std::unique_lock<std::mutex> lk(g_pause_mu);
+        TM_BLOCKING_BEGIN();
+        g_pause_cv.wait(lk, [] { return !g_paused.load(std::memory_order_relaxed); });
+        lk.unlock();
+        TM_BLOCKING_END();
+    }
     const uint32_t* args = static_cast<const uint32_t*>(G2H(g_esp + 4u));
     if (g_dump == 2) dump_before(kind, method, args);
     uint32_t count = 0, result = 0;
@@ -276,7 +297,8 @@ __attribute__((visibility("hidden"))) recomp_regs_t acD3D9CallBridgeReg(
     uint32_t l_eax, uint32_t l_ecx, uint32_t l_edx, uint32_t l_esp,
     uint32_t l_ebx, uint32_t l_esi, uint32_t l_edi, uint32_t l_ebp,
     uint32_t kind, uint32_t method) {
-    if (__builtin_expect((kind == 2 && method == 17) || (kind == 13 && method == 3) || g_trace != 0 || g_dump == 2, 0)) {
+    if (__builtin_expect((kind == 2 && method == 17) || (kind == 13 && method == 3) || g_trace != 0 || g_dump == 2 ||
+                         (g_paused.load(std::memory_order_relaxed) && kind == 2 && (method == 3 || method == 16)), 0)) {
         recomp_cpu_t* cpu = RECOMP_CPU_GLOBAL;
         cpu->c_eax = l_eax; cpu->c_ecx = l_ecx; cpu->c_edx = l_edx; cpu->c_esp = l_esp;
         cpu->c_ebx = l_ebx; cpu->c_esi = l_esi; cpu->c_edi = l_edi; cpu->c_ebp = l_ebp;
@@ -316,7 +338,8 @@ static recomp_func_t thunk_for(uint32_t kind, uint32_t method) {
 }
 #else
 __attribute__((visibility("hidden"))) void acD3D9CallBridge(uint32_t kind, uint32_t method) {
-    if (__builtin_expect((kind == 2 && method == 17) || (kind == 13 && method == 3) || g_trace != 0 || g_dump == 2, 0)) {
+    if (__builtin_expect((kind == 2 && method == 17) || (kind == 13 && method == 3) || g_trace != 0 || g_dump == 2 ||
+                         (g_paused.load(std::memory_order_relaxed) && kind == 2 && (method == 3 || method == 16)), 0)) {
         call_bridge_slow(kind, method);
         return;
     }
@@ -345,8 +368,10 @@ static tm_shim_fn thunk_for(uint32_t kind, uint32_t method) {
 #endif
 
 static uint32_t g_vas[kKinds][kMaxMethods];
+static std::mutex g_va_mu;
 extern "C" uint32_t acD3D9MethodVA(uint32_t kind, uint32_t method) {
     if (kind >= kKinds || method >= kSizes[kind]) tm_fatal("D3D9 bridge: bad method %u/%u", kind, method);
+    std::lock_guard<std::mutex> lk(g_va_mu);
     uint32_t& va = g_vas[kind][method];
     if (!va) {
         char name[64]; snprintf(name, sizeof name, "%s_%u", kKindNames[kind], method);

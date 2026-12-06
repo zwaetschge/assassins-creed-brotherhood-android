@@ -232,7 +232,7 @@ final class Launcher {
             "auto|turnip|system",
             "native|900|720|540",
             "ingame|high|medium|low",
-            "30|60",
+            "60|30",
             "auto|on|off",
             "0|1",
     };

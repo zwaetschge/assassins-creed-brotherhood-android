@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.1.14 — 2026-12-06
+- **True parallel multi-core guest execution (`TM_PARALLEL_GUEST=1`, default ON for Lazy JIT)**
+  (`runtime/src/core.c`, `runtime/src/k32_core.c`, `runtime/src/com.c`, `runtime/src/loader.c`,
+  `runtime/src/k32_file.c`, `runtime/src/acb_win32.c`, `gfx/d3d9/d3d9_bridge.cpp`,
+  `gfx/d3d9/d3d9_glue.cpp`, `jit/src/arena.rs`, `jit/src/lib.rs`, `jit/src/helpers.rs`,
+  `jit/src/lower.rs`, `jit/src/cache.rs`):
+  - Profiling Open World gameplay on AYN Odin 3 (`1920×1080`) revealed that `ACBSP.exe`'s 4 Anvil
+    worker `TaskThread`s accounted for **38.5 s** of CPU time vs **34.2 s** on the main/render
+    thread — all serialized onto a single CPU core by the cooperative `tm_machine_lock`, starving
+    the Adreno 830 GPU at 25% utilization (`27.4–29.2 fps`, `31.8–34.4 ms/frame`).
+  - Enabled true preemptive multi-core execution across all guest threads in Lazy JIT mode (with
+    `TM_PARALLEL_GUEST=0` override available), adding:
+    - Full ARM64 `SeqCst` hardware atomic lowering (`ac_jit_lock_rmw` + `UNALIGNED_ATOMIC_LOCK`)
+      for `LOCK ADD/SUB/INC/DEC/NEG/NOT/AND/OR/XOR/BTS/BTR/BTC`, implicit-lock `XCHG [mem], reg`,
+      and real `fence` (`dmb ish`) lowering for `MFENCE`/`SFENCE`/`LFENCE`.
+    - Concurrent-safe page-isolated `WxArena::emit_live()` so runtime JIT compilation never strips
+      `PROT_EXEC` from pages executing on sibling threads.
+    - Lock-free atomic `CRITICAL_SECTION` fast path (`__atomic_compare_exchange_n` + short ARM64
+      `yield` spin), real `SeqCst` `Interlocked*` shims, mutex-protected SLists/INI/registry/IOCP/COM
+      and D3D9 bridge dispatch, and acquire/release shim-table visibility.
+  - **Eliminated per-backedge cooperative yield polling in JIT loops** (`jit/src/lower.rs`):
+    Removed `[cpu+72]` load/add/store/branch + `call_indirect(YieldCheck)` from every backward
+    branch, keeping ARM64 caller-saved SIMD/GPR registers live across inner loops.
+  - **Smart dead-at-RET EFLAGS (`acjit-v7`)** (`jit/src/lower.rs`, `jit/src/cache.rs`):
+    Eliminates dead flag computation and `OFF_EFLAGS` flush/reload on normal x86-32 C/C++ function
+    epilogues (`add esp, N; ret`, etc.) while preserving EFLAGS on tiny asm thunks (≤ 16 insns) and
+    explicit flag-returning comparisons (`cmp`/`test`/`bt`/`ucomis*`/`sahf`/`stc`/`clc`). Shrinks
+    on-device JIT code cache by **-33%** (`91 MB` → `61 MB`) and auto-prunes stale `acjit-v*.bin`
+    caches on startup.
+  - **Targeted sync wakeups & leaner yielding** (`runtime/src/core.c`, `runtime/src/k32_core.c`):
+    Added `tm_sync_wake_n()` so `ReleaseSemaphore(h, n)`, auto-reset `SetEvent`, `ReleaseMutex`,
+    `LeaveCriticalSection`, and `WakeConditionVariable` wake only the needed waiter(s) instead of
+    triggering a 4-thread thundering herd, and replaced tight `Sleep(0)` `sched_yield()` syscalls
+    with 7× ARM64 `yield` hints before yielding to the kernel.
+  - **Fixed background CPU spin & accurate frame timing / ADPF reporting**
+    (`gfx/d3d9/d3d9_glue.cpp`, `Launcher.java`, `res/values*/strings.xml`):
+    - Paused `TestCooperativeLevel`/`Reset` cleanly on `g_paused`, dropping background CPU usage
+      from `96%` spin to **`0.0%` (`0 running, 46 sleeping`)** with instant clean resume.
+    - Separated `ft_work_start` (post-limiter sleep) from Present-to-Present wall time and added
+      per-window `p50/p95/p99/max` frametime logging.
+    - Promoted **60 fps** to the default launcher frame rate (`60|30`) across all 5 locales.
+  - **Verified AYN Odin 3 Open World (`1920×1080`, High/In-game, Lazy JIT `acjit-v7`)**:
+    - Uncapped: `27.4–29.2 fps` (`31.8–34.4 ms`) → **`72.5–73.3 fps`** (`13.5–13.7 ms`, **+155% / 2.55×**).
+    - Default 60 fps cap (incl. camera panning & crowds): **locked `60.0 fps`**
+      (`p50=16.7 ms`, `p95=17.2 ms`, `p99=17.4–17.7 ms`, `max=17.4–19.3 ms`, GPU 51%).
+
 ## 0.1.13 — 2026-12-06
 - **Fixed blank in-game UI button prompts & enabled native XInput Xbox 360 Controller prompts**
   (`runtime/src/dinput8.c`, `runtime/src/input.c`, `runtime/src/k32_file.c`):

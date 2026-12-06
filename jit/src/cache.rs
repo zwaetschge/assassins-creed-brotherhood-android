@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const CACHE_MAGIC: &[u8; 8] = b"ACJIT005";
-const CACHE_VERSION: u32 = 5;
+const CACHE_MAGIC: &[u8; 8] = b"ACJIT007";
+const CACHE_VERSION: u32 = 7;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH_BODY: u32 = 1;
@@ -44,6 +44,20 @@ impl DiskCache {
         } else {
             "other"
         };
+        let cur_prefix = format!("acjit-v{CACHE_VERSION}-");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("acjit-v")
+                        && name.ends_with(".bin")
+                        && !name.starts_with(&cur_prefix)
+                    {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
         let path = dir.join(format!("acjit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
 
         let mut loaded = 0u64;

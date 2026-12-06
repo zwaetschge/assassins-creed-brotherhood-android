@@ -19,8 +19,10 @@ static uint32_t g_nslots = 1;
 static pthread_mutex_t g_com_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void tm_com_class_init(tm_com_class *c) {
-    if (c->vtable) return;
-    c->vtable = tm_galloc(4u * (uint32_t)c->nmethods);
+    if (__atomic_load_n(&c->vtable, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_com_mu);
+    if (c->vtable) { pthread_mutex_unlock(&g_com_mu); return; }
+    uint32_t vt = tm_galloc(4u * (uint32_t)c->nmethods);
     for (int i = 0; i < c->nmethods; i++) {
         char nm[96];
         snprintf(nm, sizeof nm, "%s::%s", c->name, c->method_names && c->method_names[i] ? c->method_names[i] : "?");
@@ -29,8 +31,10 @@ void tm_com_class_init(tm_com_class *c) {
         char mname[96]; snprintf(mname, sizeof mname, "%d_%s", i, c->method_names && c->method_names[i] ? c->method_names[i] : "m");
         d.name = strdup(mname);
         tm_register_shims(&d, 1);
-        wr32(c->vtable + 4u * (uint32_t)i, tm_import_va(dll, d.name, 0));
+        wr32(vt + 4u * (uint32_t)i, tm_import_va(dll, d.name, 0));
     }
+    __atomic_store_n(&c->vtable, vt, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_com_mu);
 }
 
 uint32_t tm_com_new(tm_com_class *c, void *host) {
@@ -61,11 +65,12 @@ void *tm_com_host(uint32_t obj) {
 
 uint32_t tm_com_class_of(uint32_t obj) { return obj ? rd32(obj + 12) : 0; }
 
-uint32_t tm_com_addref(uint32_t obj) { uint32_t r = rd32(obj + 4) + 1; wr32(obj + 4, r); return r; }
+uint32_t tm_com_addref(uint32_t obj) {
+    return __atomic_add_fetch((uint32_t *)G2H(obj + 4), 1u, __ATOMIC_ACQ_REL);
+}
 
 uint32_t tm_com_release(uint32_t obj, void (*destroy)(void *host)) {
-    uint32_t r = rd32(obj + 4) - 1;
-    wr32(obj + 4, r);
+    uint32_t r = __atomic_sub_fetch((uint32_t *)G2H(obj + 4), 1u, __ATOMIC_ACQ_REL);
     if (r == 0) {
         void *h = tm_com_host(obj);
         uint32_t slot = rd32(obj + 8);

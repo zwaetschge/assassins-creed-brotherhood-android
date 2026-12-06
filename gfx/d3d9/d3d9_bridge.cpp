@@ -18,6 +18,7 @@
 #endif
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <thread>
 #include <cstdlib>
 
@@ -42,6 +43,7 @@ struct Object {IUnknown* native;Kind kind;uint32_t references=1;CompressedView c
 // result when the camera moves, making floors/pillars/walls flicker violently. Pass GetData
 // straight through to DXVK by default; AC_SYNC_QUERY=0 restores the legacy stale-cache mode.
 inline bool syncQueryEnabled(){static int on=-1;if(on<0){const char* e=std::getenv("AC_SYNC_QUERY");on=!(e&&*e=='0');}return on!=0;}
+std::recursive_mutex g_d3d_mu;
 std::unordered_map<uint32_t,Object> objects;
 // Each guest COM object is a 16-byte allocation: [0]=vtable, [4]=magic, [8]=Object*.
 // Direct pointer lookup avoids hashing/collisions on every SetTexture/SetShader/Draw.
@@ -253,6 +255,7 @@ void configureD3D9Bridge(void* base,uint32_t (*allocator)(uint32_t),void (*deall
 #endif
 }
 void shutdownD3D9Bridge(){
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_mu);
     for(auto& lock:resourceLocks)freeGuest(lock.second.guest);resourceLocks.clear();
     for(uint32_t kind=15;kind;--kind)for(auto it=objects.begin();it!=objects.end();){
         if(static_cast<uint32_t>(it->second.kind)!=kind){++it;continue;}
@@ -269,6 +272,7 @@ void setD3D9HostWindow(ANativeWindow* window){hostWindow=window;dxvkAndroidSetWi
 bool d3d9RequestsSurface(){return surfaceRequested;}
 void acknowledgeD3D9Surface(bool available){surfaceAvailable=available;}
 uint32_t createGuestD3D9(uint32_t sdk){
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_mu);
     auto native=Direct3DCreate9(sdk);
     NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"D3D9","DXVK native Direct3DCreate9 sdk=%u",sdk);
     return wrap(native,Kind::D3D9);
@@ -291,6 +295,7 @@ void noteVertexDeclaration(const D3DVERTEXELEMENT9* elements){
 // lost and needing a reset, which the game handles as on Windows.
 bool deviceResetPending=false;
 uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumentCount){
+    std::lock_guard<std::recursive_mutex> lk(g_d3d_mu);
     uint32_t kind=(token-methodBase)>>12,method=((token-methodBase)&4095u)>>4;
     // Fast path for the hot IDirect3DDevice9 per-draw/state methods (95%+ of all calls).
     if(__builtin_expect(kind==2&&args[0]==fastDevAddr&&fastDev!=nullptr&&method>17,1)){
