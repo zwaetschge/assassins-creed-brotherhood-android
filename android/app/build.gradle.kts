@@ -1,0 +1,31 @@
+plugins { id("com.android.application") }
+
+android {
+    namespace = "ch.plum.acbrecomp"
+    compileSdk = 35
+    ndkVersion = "27.3.13750724"   // the NDK tools/build_android_so.sh uses; AGP strips libacbrecomp.so with it
+    buildToolsVersion = "35.0.0"
+    defaultConfig {
+        applicationId = "ch.plum.acbrecomp"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 13
+        versionName = "0.1.12"
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    // libacbrecomp.so (runtime + lifted game code) is prebuilt locally with the
+    // NDK from the user's own ACBSP.exe; see port/RECOMP_STATUS.md.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += "**/libvulkan_turnip.so"
+        }
+    }
+    buildTypes {
+        getByName("debug") { isDebuggable = true }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
