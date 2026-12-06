@@ -87,7 +87,18 @@ static const int pk_vk[PK_N] = {
 static int s_pk_on = -1;
 static uint32_t s_pk_want;                      /* keys currently held by the bridge */
 static int s_pk_mouse;                          /* mouse button mask last sent */
+static volatile uint64_t g_xinput_poll_ns;      /* last time the game polled XInputGetState(0) */
+static int g_tcam_dx, g_tcam_dy;
+static uint64_t g_tcam_ns;
 static void pk_mouse_bit(int bit, int down);
+
+void tm_input_xinput_polled(void) {
+    g_xinput_poll_ns = tm_now_ns();
+}
+static int xinput_active(uint64_t now) {
+    uint64_t t = g_xinput_poll_ns;
+    return t != 0 && now >= t && (now - t) < 500000000ull;
+}
 
 static void pad_keys_bridge(int connected, uint32_t buttons, int lt, int rt, int lx, int ly, int rx, int ry) {
     if (s_pk_on < 0) {
@@ -96,6 +107,17 @@ static void pad_keys_bridge(int connected, uint32_t buttons, int lt, int rt, int
         if (s_pk_on) TM_INFO("input: pad translated to keyboard bindings (TM_PAD_KEYS=0 disables)");
     }
     if (!s_pk_on) return;
+    /* When the game is actively polling native XInput (Controller (XBOX 360 For Windows)),
+     * yield so pad inputs go straight through XInput without double-firing keyboard/mouse keys. */
+    if (xinput_active(tm_now_ns())) {
+        if (s_pk_want) {
+            for (int i = 0; i < PK_N; i++) if (s_pk_want & (1u << i)) tm_input_key(pk_vk[i], 0);
+            s_pk_want = 0;
+        }
+        if (s_pk_mouse & 1) pk_mouse_bit(0, 0);
+        if (s_pk_mouse & 2) pk_mouse_bit(1, 0);
+        return;
+    }
     if (!connected) { buttons = 0; lt = rt = lx = ly = rx = ry = 0; }
 
     const int dead = 6500;
@@ -172,9 +194,22 @@ int tm_input_pad_get_slot(int i, uint8_t *p) {
             if (state != g_macro_last) { g_macro_last = state; packet = ++g_pads[0].packet; }
             if (e > g_macro_end) { g_macro_t0 = 0; TM_INFO("input: pad macro done"); }
         }
+        int16_t rx = g_pads[i].rx, ry = g_pads[i].ry;
+        if (i == 0 && rx == 0 && ry == 0 && (g_tcam_dx || g_tcam_dy)) {
+            if (now >= g_tcam_ns && (now - g_tcam_ns) < 90000000ull) {
+                int sx = g_tcam_dx * 2200, sy = -g_tcam_dy * 2200;
+                if (sx > 32767) sx = 32767; else if (sx < -32767) sx = -32767;
+                if (sy > 32767) sy = 32767; else if (sy < -32767) sy = -32767;
+                rx = (int16_t)sx; ry = (int16_t)sy;
+                g_tcam_dx /= 2; g_tcam_dy /= 2;
+                packet = ++g_pads[0].packet;
+            } else {
+                g_tcam_dx = g_tcam_dy = 0;
+            }
+        }
         memcpy(p, &packet, 4); memcpy(p + 4, &buttons, 2);
         p[6] = lt; p[7] = rt;
-        memcpy(p + 8, &g_pads[i].lx, 2); memcpy(p + 10, &g_pads[i].ly, 2); memcpy(p + 12, &g_pads[i].rx, 2); memcpy(p + 14, &g_pads[i].ry, 2);
+        memcpy(p + 8, &g_pads[i].lx, 2); memcpy(p + 10, &g_pads[i].ly, 2); memcpy(p + 12, &rx, 2); memcpy(p + 14, &ry, 2);
     }
     pthread_mutex_unlock(&g_mu);
     return ok;
@@ -325,10 +360,12 @@ static void pk_mouse_bit(int bit, int down) {
  * relative motion through DirectInput immediate & buffered APIs. */
 void tm_input_mouse_rel(int dx, int dy) {
     if (!dx && !dy) return;
+    uint64_t now = tm_now_ns();
     pthread_mutex_lock(&g_mu);
     g_mouse.dx += dx; g_mouse.dy += dy;
     if (dx) mev_push(0, (uint32_t)dx);
     if (dy) mev_push(4, (uint32_t)dy);
+    g_tcam_dx += dx; g_tcam_dy += dy; g_tcam_ns = now;
     pthread_mutex_unlock(&g_mu);
 }
 

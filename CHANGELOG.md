@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.13 — 2026-12-06
+- **Fixed blank in-game UI button prompts & enabled native XInput Xbox 360 Controller prompts**
+  (`runtime/src/dinput8.c`, `runtime/src/input.c`, `runtime/src/k32_file.c`):
+  - Implemented `IDirectInputDevice8::EnumObjects` and `GetObjectInfo` for keyboard (`GUID_Key`
+    scancode names), mouse (`GUID_Button` + axes), and joystick devices, and propagated `wide`
+    interface mode in `CreateDevice`. Previously `EnumObjects` was a no-op stub, leaving all 256
+    keyboard and 8 mouse button name slots empty so HUD & tutorial prompts rendered as blank white
+    circles.
+  - Enabled `ACBSP.exe`'s built-in native XInput Xbox 360 controller path (`DIPROP_VIDPID`
+    `0x046D:0xC242`, bypassing the missing Windows WMI `IsXInputDevice` check) so gamepads and the
+    on-screen TouchPad now render native Xbox 360 HUD button icons (`Y`, `X`, `B`, `A`, `LT/RT`,
+    `LB/RB`, `LS/RS`) with full analog sticks, triggers, and rumble instead of generic DirectInput
+    `Button 0 / Button 2` labels.
+  - Added `[Input] SelectedInput` auto-default (`Controller (XBOX 360 For Windows)`) to
+    `GetPrivateProfileStringW` (matching `GetPrivateProfileStringA`) when a gamepad or TouchPad is
+    connected and no choice is saved yet in `ACBrotherhood.ini`.
+  - Auto-yield `pad_keys_bridge` in `input.c` while `ACBSP.exe` is actively polling native
+    `XInputGetState(0)` to avoid duplicate keyboard/mouse input, and feed TouchPad camera drags into
+    the XInput right stick when no physical right stick is moved.
+
 ## 0.1.12 — 2026-12-06
 - **Profile-guided AOT optimization (`config/hot_files.txt`, `config/hot_order.txt`)**:
   Recorded a 15,009-sample `simpleperf` profile of live 3D gameplay (`MASS EXODUS`, Galaxy Tab S8

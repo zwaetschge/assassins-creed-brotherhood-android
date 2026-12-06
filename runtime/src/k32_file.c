@@ -879,10 +879,15 @@ static void shim_GetPrivateProfileStringW(void) {
     if (ARG(5)) tm_w2u(ARG(5), file, sizeof file);
     uint32_t buf = ARG(3), n = ARG(4);
     char cur[256] = "", k[256], v[768];
-    int ln = ini_load(file, lines, 2048);
+    int ln = ini_load(file, lines, 2048), found_val = 0;
     for (int i = 0; i < ln; i++) {
         if (ini_is_section(lines[i], cur, sizeof cur)) continue;
-        if (!strcasecmp(cur, sec) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, key)) { snprintf(def, sizeof def, "%s", v); break; }
+        if (!strcasecmp(cur, sec) && ini_key(lines[i], k, sizeof k, v, sizeof v) && !strcasecmp(k, key)) { snprintf(def, sizeof def, "%s", v); found_val = 1; break; }
+    }
+    if (!found_val && !strcasecmp(sec, "Input") && !strcasecmp(key, "SelectedInput")) {
+        uint8_t st[16]; const char *pref = getenv("AC_INPUT");
+        if (!(pref && !strcasecmp(pref, "keyboard")) && tm_input_pad_get_slot(0, st))
+            snprintf(def, sizeof def, "Controller (XBOX 360 For Windows)");
     }
     uint16_t wtmp[1024];
     int wlen = tm_utf8_to_utf16(def, wtmp, 1024);

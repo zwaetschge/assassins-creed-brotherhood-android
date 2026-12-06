@@ -147,7 +147,133 @@ static void dev_GetCapabilities(void) {
     }
     RET(DI_OK, 2);
 }
-static void dev_EnumObjects(void) { RET(DI_OK, 4); }
+static void write_di_guid(uint32_t p, uint32_t d1, uint16_t d2) {
+    static const uint8_t tail[10] = { 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 };
+    wr32(p, d1); wr16(p + 4, d2); memcpy(G2H(p + 6), tail, 10);
+}
+static const char *dik_key_name(uint32_t dik) {
+    switch (dik) {
+    case 0x01: return "Esc";
+    case 0x02: return "1"; case 0x03: return "2"; case 0x04: return "3"; case 0x05: return "4";
+    case 0x06: return "5"; case 0x07: return "6"; case 0x08: return "7"; case 0x09: return "8";
+    case 0x0A: return "9"; case 0x0B: return "0"; case 0x0C: return "-"; case 0x0D: return "=";
+    case 0x0E: return "Backspace"; case 0x0F: return "Tab";
+    case 0x10: return "Q"; case 0x11: return "W"; case 0x12: return "E"; case 0x13: return "R";
+    case 0x14: return "T"; case 0x15: return "Y"; case 0x16: return "U"; case 0x17: return "I";
+    case 0x18: return "O"; case 0x19: return "P"; case 0x1A: return "["; case 0x1B: return "]";
+    case 0x1C: return "Enter"; case 0x1D: return "Ctrl";
+    case 0x1E: return "A"; case 0x1F: return "S"; case 0x20: return "D"; case 0x21: return "F";
+    case 0x22: return "G"; case 0x23: return "H"; case 0x24: return "J"; case 0x25: return "K";
+    case 0x26: return "L"; case 0x27: return ";"; case 0x28: return "'"; case 0x29: return "`";
+    case 0x2A: return "Shift"; case 0x2B: return "\\";
+    case 0x2C: return "Z"; case 0x2D: return "X"; case 0x2E: return "C"; case 0x2F: return "V";
+    case 0x30: return "B"; case 0x31: return "N"; case 0x32: return "M"; case 0x33: return ",";
+    case 0x34: return "."; case 0x35: return "/"; case 0x36: return "Right Shift";
+    case 0x37: return "Num *"; case 0x38: return "Alt"; case 0x39: return "Space";
+    case 0x3A: return "Caps Lock";
+    case 0x3B: return "F1"; case 0x3C: return "F2"; case 0x3D: return "F3"; case 0x3E: return "F4";
+    case 0x3F: return "F5"; case 0x40: return "F6"; case 0x41: return "F7"; case 0x42: return "F8";
+    case 0x43: return "F9"; case 0x44: return "F10"; case 0x45: return "Num Lock";
+    case 0x46: return "Scroll Lock";
+    case 0x47: return "Num 7"; case 0x48: return "Num 8"; case 0x49: return "Num 9"; case 0x4A: return "Num -";
+    case 0x4B: return "Num 4"; case 0x4C: return "Num 5"; case 0x4D: return "Num 6"; case 0x4E: return "Num +";
+    case 0x4F: return "Num 1"; case 0x50: return "Num 2"; case 0x51: return "Num 3"; case 0x52: return "Num 0";
+    case 0x53: return "Num Del"; case 0x56: return "\\";
+    case 0x57: return "F11"; case 0x58: return "F12";
+    case 0x9C: return "Num Enter"; case 0x9D: return "Right Ctrl"; case 0xB5: return "Num /";
+    case 0xB7: return "Sys Req"; case 0xB8: return "Right Alt"; case 0xC5: return "Pause";
+    case 0xC7: return "Home"; case 0xC8: return "Up"; case 0xC9: return "Page Up";
+    case 0xCB: return "Left"; case 0xCD: return "Right";
+    case 0xCF: return "End"; case 0xD0: return "Down"; case 0xD1: return "Page Down";
+    case 0xD2: return "Insert"; case 0xD3: return "Delete";
+    case 0xDB: return "Left Windows"; case 0xDC: return "Right Windows"; case 0xDD: return "Application";
+    default: return NULL;
+    }
+}
+/* DIDEVICEOBJECTINSTANCE{A,W}: dwSize(0), guidType(4), dwOfs(20), dwType(24), dwFlags(28),
+ * tszName[260](32), ... total 316 bytes (ANSI) / 576 bytes (Unicode). */
+static void fill_obj_inst(uint32_t p, int wide, uint32_t guid_d1, uint16_t guid_d2,
+                          uint32_t ofs, uint32_t type, uint32_t flags, const char *name) {
+    uint32_t sz = wide ? 576u : 316u;
+    memset(G2H(p), 0, sz);
+    wr32(p, sz);
+    write_di_guid(p + 4, guid_d1, guid_d2);
+    wr32(p + 20, ofs);
+    wr32(p + 24, type);
+    wr32(p + 28, flags);
+    if (name) {
+        if (wide) tm_u2w(name, p + 32, 260);
+        else snprintf((char *)G2H(p + 32), 260, "%s", name);
+    }
+}
+static int enum_obj_emit(uint32_t cb, uint32_t ref, uint32_t filter, uint32_t p, int wide,
+                         uint32_t guid_d1, uint16_t guid_d2, uint32_t ofs, uint32_t type,
+                         uint32_t flags, const char *name) {
+    if ((filter & 0xFFu) && !(type & filter & 0xFFu)) return 1;
+    fill_obj_inst(p, wide, guid_d1, guid_d2, ofs, type, flags, name);
+    return tm_call_guest(cb, 2, p, ref) != 0;
+}
+static void dev_EnumObjects(void) {
+    DevState *d = tm_com_host(ARG(0));
+    uint32_t cb = ARG(1), ref = ARG(2), filter = ARG(3);
+    if (!d || !cb) RET(DI_OK, 4);
+    int wide = d->wide;
+    uint32_t p = tm_galloc(576);
+    if (d->kind == DEV_KEYBOARD) {
+        for (uint32_t dik = 1; dik < 256; dik++) {
+            const char *name = dik_key_name(dik);
+            if (!name) continue;
+            if (!enum_obj_emit(cb, ref, filter, p, wide, 0x55728220u, 0xD33Cu,
+                               dik, 0x00000004u | (dik << 8), 0, name)) break;
+        }
+    } else if (d->kind == DEV_MOUSE) {
+        static const uint32_t ax_g[3] = { 0xA36D02E0u, 0xA36D02E1u, 0xA36D02E2u };
+        static const char *ax_n[3] = { "X-axis", "Y-axis", "Wheel" };
+        int cont = 1;
+        for (uint32_t i = 0; i < 3 && cont; i++)
+            cont = enum_obj_emit(cb, ref, filter, p, wide, ax_g[i], 0xC9F3u,
+                                 i * 4u, 0x00000001u | (i << 8), 0, ax_n[i]);
+        for (uint32_t i = 0; i < 8 && cont; i++) {
+            char bn[16]; snprintf(bn, sizeof bn, "Button %u", i);
+            cont = enum_obj_emit(cb, ref, filter, p, wide, 0xA36D02F0u, 0xC9F3u,
+                                 12u + i, 0x00000004u | ((3u + i) << 8), 0, bn);
+        }
+    } else if (d->kind == DEV_JOYSTICK) {
+        static const uint32_t ax_g[6] = { 0xA36D02E0u, 0xA36D02E1u, 0xA36D02E2u, 0xA36D02F4u, 0xA36D02F5u, 0xA36D02E3u };
+        static const char *ax_n[6] = { "X Axis", "Y Axis", "Z Axis", "X Rotation", "Y Rotation", "Z Rotation" };
+        int cont = 1;
+        if (d->nobj > 0) {
+            for (int i = 0; i < d->nobj && cont; i++) {
+                uint32_t ofs = d->obj[i].ofs; int w = d->obj[i].what;
+                if (w >= 0 && w < 6) {
+                    cont = enum_obj_emit(cb, ref, filter, p, wide, ax_g[w], 0xC9F3u,
+                                         ofs, 0x00000002u | ((uint32_t)w << 8), 0, ax_n[w]);
+                } else if (w >= J_BTN && w < J_POV) {
+                    uint32_t bi = (uint32_t)(w - J_BTN);
+                    char bn[16]; snprintf(bn, sizeof bn, "Button %u", bi);
+                    cont = enum_obj_emit(cb, ref, filter, p, wide, 0xA36D02F0u, 0xC9F3u,
+                                         ofs, 0x00000004u | (bi << 8), 0, bn);
+                } else if (w == J_POV) {
+                    cont = enum_obj_emit(cb, ref, filter, p, wide, 0xA36D02F2u, 0xC9F3u,
+                                         ofs, 0x00000010u, 0, "Hat Switch");
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < 5 && cont; i++)
+                cont = enum_obj_emit(cb, ref, filter, p, wide, ax_g[i], 0xC9F3u,
+                                     i * 4u, 0x00000002u | (i << 8), 0, ax_n[i]);
+            for (uint32_t i = 0; i < 10 && cont; i++) {
+                char bn[16]; snprintf(bn, sizeof bn, "Button %u", i);
+                cont = enum_obj_emit(cb, ref, filter, p, wide, 0xA36D02F0u, 0xC9F3u,
+                                     48u + i, 0x00000004u | (i << 8), 0, bn);
+            }
+            if (cont) enum_obj_emit(cb, ref, filter, p, wide, 0xA36D02F2u, 0xC9F3u,
+                                    32u, 0x00000010u, 0, "Hat Switch");
+        }
+    }
+    tm_gfree(p);
+    RET(DI_OK, 4);
+}
 /* properties: rguidProp is a small integer (MAKEDIPROP); DIPROPHEADER { dwSize, dwHeaderSize, dwObj, dwHow } */
 static int prop_axis(DevState *d, uint32_t ph) {
     uint32_t how = rd32(ph + 12), obj = rd32(ph + 8);
@@ -159,8 +285,8 @@ static void dev_GetProperty(void) {
     if (!d || d->kind != DEV_JOYSTICK || !ph) RET(S_OK, 3);
     switch (id) {
     case 4: { int a = prop_axis(d, ph); int i = a >= 0 ? a : 0; wr32(ph + 16, (uint32_t)d->lo[i]); wr32(ph + 20, (uint32_t)d->hi[i]); RET(DI_OK, 3); }   /* DIPROP_RANGE */
-    case 24: wr32(ph + 16, 0x028E045Eu); RET(DI_OK, 3);                                                  /* DIPROP_VIDPID */
-    case 12: memset(G2H(ph + 16), 0, 16); tm_u2w("\\?\HID#VID_045E&PID_028E&IG_00#1&2d595ca7&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", ph + 32, 260); RET(DI_OK, 3);   /* DIPROP_GUIDANDPATH */
+    case 24: wr32(ph + 16, 0xC242046Du); RET(DI_OK, 3);                                                  /* DIPROP_VIDPID: forces native XInput Xbox 360 controller path without WMI */
+    case 12: memset(G2H(ph + 16), 0, 16); tm_u2w("\\\\?\\HID#VID_045E&PID_028E&IG_00#1&2d595ca7&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", ph + 32, 260); RET(DI_OK, 3);   /* DIPROP_GUIDANDPATH */
     case 19: case 20: tm_u2w(JOY_NAME, ph + 16, 260); RET(DI_OK, 3);                                     /* PRODUCTNAME / INSTANCENAME */
     case 16: wr32(ph + 16, 0); RET(DI_OK, 3);                                                             /* DIPROP_JOYSTICKID */
     default: RET(0x80070002u, 3);                                                                         /* DIERR_UNSUPPORTED-ish */
@@ -278,7 +404,34 @@ static void dev_SetDataFormat(void) {
 }
 static void dev_SetEventNotification(void) { RET(DI_OK, 2); }
 static void dev_SetCooperativeLevel(void) { RET(DI_OK, 3); }
-static void dev_GetObjectInfo(void) { RET(E_NOTIMPL, 4); }
+static void dev_GetObjectInfo(void) {
+    DevState *d = tm_com_host(ARG(0));
+    uint32_t p = ARG(1), obj = ARG(2), how = ARG(3);
+    if (!d || !p) RET(0x80070057u, 4);
+    uint32_t sz = rd32(p);
+    int wide = sz == 576u ? 1 : sz == 316u ? 0 : d->wide;
+    if (d->kind == DEV_KEYBOARD) {
+        uint32_t dik = how == 1 ? obj : ((obj >> 8) & 0xFFFFu);
+        const char *name = dik_key_name(dik);
+        if (name) {
+            fill_obj_inst(p, wide, 0x55728220u, 0xD33Cu, dik, 0x00000004u | (dik << 8), 0, name);
+            RET(DI_OK, 4);
+        }
+    } else if (d->kind == DEV_MOUSE && how == 1) {
+        if (obj == 0 || obj == 4 || obj == 8) {
+            static const uint32_t ax_g[3] = { 0xA36D02E0u, 0xA36D02E1u, 0xA36D02E2u };
+            static const char *ax_n[3] = { "X-axis", "Y-axis", "Wheel" };
+            uint32_t i = obj / 4u;
+            fill_obj_inst(p, wide, ax_g[i], 0xC9F3u, obj, 0x00000001u | (i << 8), 0, ax_n[i]);
+            RET(DI_OK, 4);
+        } else if (obj >= 12 && obj < 20) {
+            char bn[16]; snprintf(bn, sizeof bn, "Button %u", obj - 12u);
+            fill_obj_inst(p, wide, 0xA36D02F0u, 0xC9F3u, obj, 0x00000004u | ((3u + obj - 12u) << 8), 0, bn);
+            RET(DI_OK, 4);
+        }
+    }
+    RET(0x80070002u, 4);
+}
 static void dev_GetDeviceInfo(void) {
     DevState *d = tm_com_host(ARG(0)); uint32_t p = ARG(1);
     if (d && d->kind == DEV_JOYSTICK && p) fill_instance(p, rd32(p) == 1100);
@@ -319,6 +472,7 @@ static tm_shim_fn dev_methods[] = {
 static void di_qi(void) { if (ARG(2)) wr32(ARG(2), ARG(0)); RET(S_OK, 3); }
 static void di_addref(void) { RET(tm_com_addref(ARG(0)), 1); }
 static void di_release(void) { RET(tm_com_release(ARG(0), free), 1); }
+static int g_di_wide;
 static void di_CreateDevice(void) {
     /* (this, REFGUID rguid, LPDIRECTINPUTDEVICE8* out, punkOuter). The GUID's
      * first dword distinguishes the system keyboard/mouse (GUID_SysKeyboard /
@@ -330,7 +484,7 @@ static void di_CreateDevice(void) {
         if (d1 == 0x6F1D2B61u) kind = DEV_KEYBOARD;   /* GUID_SysKeyboard */
         else if (d1 == 0x6F1D2B60u) kind = DEV_MOUSE; /* GUID_SysMouse */
     }
-    DevState *d = calloc(1, sizeof *d); d->kind = kind;
+    DevState *d = calloc(1, sizeof *d); d->kind = kind; d->wide = g_di_wide;
     for (int i = 0; i < 8; i++) { d->lo[i] = 0; d->hi[i] = 65535; }
     uint32_t obj = tm_com_new(&c_dev, d);
     if (out) wr32(out, obj);
@@ -339,7 +493,6 @@ static void di_CreateDevice(void) {
 }
 /* EnumDevices(this, dwDevType, callback, pvRef, dwFlags): the controller of slot 0, when one is
  * connected, for "all devices" and the game-controller class/types. */
-static int g_di_wide;
 static void di_EnumDevices(void) {
     uint32_t type = ARG(1), cb = ARG(2), ref = ARG(3);
     uint8_t st[16];
@@ -386,11 +539,13 @@ static void shim_DirectInput8Create(void) {
 
 /* XInput: pads 0..3 come from the platform layer (input.c); a slot without a controller
  * answers ERROR_DEVICE_NOT_CONNECTED (1167). */
+void tm_input_xinput_polled(void);
 static void shim_XInputGetState(void) {
     /* (dwUserIndex, XINPUT_STATE*) */
     { static uint32_t n; if (n++ < 4 || (n & 0x3FFF) == 0) TM_INFO("XInputGetState(%u) call %u from %08X", ARG(0), n, g_cur_func); }
     if (ARG(1)) memset(G2H(ARG(1)), 0, 16);
     if (ARG(0) < 4 && ARG(1) && tm_input_pad_get_slot((int)ARG(0), G2H(ARG(1)))) {
+        if (ARG(0) == 0) tm_input_xinput_polled();
         static int n;
         if (rd16(ARG(1) + 4) && n < 12) { n++; TM_INFO("XInputGetState(%u): packet %u buttons %04X (from %08X)", ARG(0), rd32(ARG(1)), rd16(ARG(1) + 4), g_cur_func); }
         RET(0, 2);
