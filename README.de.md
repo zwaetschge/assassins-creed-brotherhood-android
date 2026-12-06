@@ -42,16 +42,17 @@ Verbindung zu Ubisoft oder Valve.
 
 ## Status & Leistung
 
-**v0.1.12** — live verifiziert auf einem **Galaxy Tab S8 Ultra (SM-X900, Android 16, Adreno 730,
-Qualcomm-Systemtreiber `512.615.98`, Vulkan 1.1.128)** über Intros (`binkw32.dll`), Animus-
-Titelbildschirm, Hauptmenü, Profilerstellung, Spielstände, Audio, Touch-Steuerung und spielbare
-3D-Szenen (`MASS EXODUS`, Grafikqualität *Hoch*):
+**v0.1.12** — live verifiziert über Intros (`binkw32.dll`), Animus-Titelbildschirm, Hauptmenü,
+Profilerstellung, Spielstände, Audio, Touch-/Gamepad-Steuerung und spielbare 3D-Szenen
+(`MASS EXODUS`, Grafikqualität *Hoch*) auf zwei ARM64-Android-Geräten:
 
-| Auflösung (`AC_RESOLUTION`) | Render-Auflösung (16:10) | Experten-AOT (`0.1.12`) | Clean-Room Lazy JIT (`0.1.12-lazy`) |
-| --- | --- | --- | --- |
-| `720p (Ausgewogen)` | `1154×720` | **30,1–33,5 fps** (`29,3–32,6 ms`) | **26,7–27,8 fps** (`35,5–37,0 ms`) |
-| `900p` | `1442×900` | **24,5–26,4 fps** (`37,2–40,1 ms`) | — |
-| `Nativ` | `2960×1848` | **19,6 fps** (GPU-Fillrate-Limit bei 5,47 MP) | — |
+| Gerät | Auflösung (`AC_RESOLUTION`) | Render-Auflösung | Experten-AOT (`0.1.12`) | Clean-Room Lazy JIT (`0.1.12-lazy`) |
+| --- | --- | --- | --- | --- |
+| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | `Nativ` (60-fps-Limit) | `1920×1080` | **60,0 fps stabil** | **60,0 fps stabil** (`16,5 ms`) |
+| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | `Nativ` (ohne Limit) | `1920×1080` | **92,3–94,1 fps** (`10,5–10,7 ms`) | **70,1–70,9 fps** (`13,9–14,1 ms`) |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `720p (Ausgewogen)` | `1154×720` | **30,1–33,5 fps** (`29,3–32,6 ms`) | **26,7–27,8 fps** (`35,5–37,0 ms`) |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `900p` | `1442×900` | **24,5–26,4 fps** (`37,2–40,1 ms`) | — |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `Nativ` | `2960×1848` | **19,6 fps** (GPU-Fillrate-Limit bei 5,47 MP) | — |
 
 Der vollständige Fortschritt steht in [`CHANGELOG.md`](CHANGELOG.md).
 

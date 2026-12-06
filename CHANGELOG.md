@@ -48,6 +48,9 @@
     `GameImporter.java` (`ACBSP.exe` SHA-256 + `dlc/` + `.csv`), `AndroidManifest.xml` & Nexus Mods
     client (`assassinscreedbrotherhood`), `tools/build_all.sh`, `build.sh`, and GitHub Actions workflow.
   - Packed `port/catalog/ACBSP.json.xz` (387,585 functions, 8.1 MB) and passed `tools/audit_clean_tree.py`.
+- **Verified live on AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, Android 15, High graphics, `MASS EXODUS`)**:
+  - **Clean-Room Lazy JIT `0.1.12-lazy`** (`Native` `1920×1080`): **60.0 fps locked** (`16.5 ms`, `Present 0.2 ms`) with 60 fps cap; **70.1–70.9 fps** (`13.9–14.1 ms`) uncapped (`40,222 cached functions`)
+  - **Expert AOT `0.1.12`** (`Native` `1920×1080`): **92.3–94.1 fps** (`10.5–10.7 ms`, `Present 0.1 ms`) uncapped
 - **Verified live on Galaxy Tab S8 Ultra (SM-X900, Android 16, Adreno 730, High graphics, `MASS EXODUS`)**:
   - **Expert AOT `0.1.12`**:
     - `720p` (`1154×720`): **30.1–33.5 fps** (`game+D3D 29.3–32.6 ms`, `Present 0.5–0.7 ms`)

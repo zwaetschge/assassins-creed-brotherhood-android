@@ -39,16 +39,17 @@ Ubisoft or Valve.
 
 ## Status & Performance
 
-**v0.1.12** — verified live on a **Galaxy Tab S8 Ultra (SM-X900, Android 16, Adreno 730, stock
-Qualcomm driver `512.615.98`, Vulkan 1.1.128)** across intros (`binkw32.dll`), Animus title screen,
-main menu, profile creation, savegames, audio, touch controls, and playable 3D scenes (`MASS EXODUS`,
-High graphics preset):
+**v0.1.12** — verified live across intros (`binkw32.dll`), Animus title screen, main menu, profile
+creation, savegames, audio, touch/gamepad controls, and playable 3D scenes (`MASS EXODUS`, High
+graphics preset) on two ARM64 Android devices:
 
-| Resolution (`AC_RESOLUTION`) | Render size (16:10) | Expert AOT (`0.1.12`) | Clean-Room Lazy JIT (`0.1.12-lazy`) |
-| --- | --- | --- | --- |
-| `720p (Balanced)` | `1154×720` | **30.1–33.5 fps** (`29.3–32.6 ms`) | **26.7–27.8 fps** (`35.5–37.0 ms`) |
-| `900p` | `1442×900` | **24.5–26.4 fps** (`37.2–40.1 ms`) | — |
-| `Native` | `2960×1848` | **19.6 fps** (GPU fillrate limit at 5.47 MP) | — |
+| Device | Resolution (`AC_RESOLUTION`) | Render size | Expert AOT (`0.1.12`) | Clean-Room Lazy JIT (`0.1.12-lazy`) |
+| --- | --- | --- | --- | --- |
+| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | `Native` (60 fps cap) | `1920×1080` | **60.0 fps locked** | **60.0 fps locked** (`16.5 ms`) |
+| **AYN Odin 3** (Snapdragon 8 Elite, Adreno 830, Android 15) | `Native` (uncapped) | `1920×1080` | **92.3–94.1 fps** (`10.5–10.7 ms`) | **70.1–70.9 fps** (`13.9–14.1 ms`) |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `720p (Balanced)` | `1154×720` | **30.1–33.5 fps** (`29.3–32.6 ms`) | **26.7–27.8 fps** (`35.5–37.0 ms`) |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `900p` | `1442×900` | **24.5–26.4 fps** (`37.2–40.1 ms`) | — |
+| **Galaxy Tab S8 Ultra** (Snapdragon 8 Gen 1, Adreno 730, Android 16) | `Native` | `2960×1848` | **19.6 fps** (GPU fillrate limit at 5.47 MP) | — |
 
 Full progress is tracked in [`CHANGELOG.md`](CHANGELOG.md).
 
