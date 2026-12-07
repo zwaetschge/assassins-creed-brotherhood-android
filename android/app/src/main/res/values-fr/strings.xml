@@ -71,4 +71,8 @@
     <string name="imp_done">"Données importées : %1$d fichiers, %2$.1f Go."</string>
     <string name="touch_high">"HAUT"</string>
     <string name="touch_lock">"CIBLE"</string>
+    <string name="btn_export_log">"EXPORTER LE JOURNAL (GITHUB)"</string>
+    <string name="log_exporting">"Exportation du journal …"</string>
+    <string name="log_exported">"Journal exporté pour GitHub (%1$d Ko)."</string>
+    <string name="log_export_failed">"Impossible d'exporter le journal : %1$s"</string>
 </resources>

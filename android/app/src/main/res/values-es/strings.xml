@@ -71,4 +71,8 @@
     <string name="imp_done">"Datos importados: %1$d archivos, %2$.1f GB."</string>
     <string name="touch_high">"ALTO"</string>
     <string name="touch_lock">"OBJ."</string>
+    <string name="btn_export_log">"EXPORTAR REGISTRO (GITHUB)"</string>
+    <string name="log_exporting">"Exportando registro …"</string>
+    <string name="log_exported">"Registro exportado para GitHub (%1$d KB)."</string>
+    <string name="log_export_failed">"No se pudo exportar el registro: %1$s"</string>
 </resources>
