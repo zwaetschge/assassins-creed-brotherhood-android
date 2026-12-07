@@ -449,3 +449,8 @@ JNIEXPORT jint JNICALL Java_ch_plum_acbrecomp_MainActivity_nativeClearJitCache(J
     return 0;
 #endif
 }
+
+JNIEXPORT jstring JNICALL Java_ch_plum_acbrecomp_MainActivity_nativeVulkanDriverSummary(JNIEnv *env, jclass c) {
+    (void)c;
+    return (*env)->NewStringUTF(env, acGetVulkanDriverSummary());
+}

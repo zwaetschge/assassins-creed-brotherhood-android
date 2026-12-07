@@ -67,6 +67,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static native boolean nativeIsLazyJit();
     static native long[] nativeJitStats();
     static native int nativeClearJitCache(String dir);
+    static native String nativeVulkanDriverSummary();
 
     private TextView status, log;
     private SurfaceView gameView;
@@ -74,10 +75,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private View overlay;
     private Launcher launcher;
     private SharedPreferences prefs;
+    private CustomDriverManager customDrivers;
     private AcbModCatalog modCatalog;
     private AcbModManagerDialog modManager;
     private volatile GameImporter importer;
-    static final int REQ_TREE = 11, REQ_ZIP = 12, REQ_MOD_FILE = 13, REQ_MOD_FOLDER = 14;
+    static final int REQ_TREE = 11, REQ_ZIP = 12, REQ_MOD_FILE = 13, REQ_MOD_FOLDER = 14, REQ_DRIVER = 15;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private static boolean started;      // the game runs once per process, whatever happens to the activity
     private boolean surfaceReady, startPending, overlayPinned, resumed;
@@ -233,6 +235,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             pm.addThermalStatusListener(getMainExecutor(), this::onThermal);
             onThermal(pm.getCurrentThermalStatus());
         }
+        customDrivers = new CustomDriverManager(this, prefs);
         modCatalog = new AcbModCatalog(userDir());
         launcher = new Launcher(this, prefs, new Launcher.Actions() {
             @Override public void play() { startGame(); }
@@ -258,8 +261,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 long bytes = dir.isDirectory() ? dirSize(dir) : 0;
                 return bytes > 0 ? String.format(java.util.Locale.US, "%.1f MB", bytes / 1e6) : "";
             }
+            @Override public void importCustomDriver() { pickCustomDriver(); }
+            @Override public void removeCustomDriver() {
+                customDrivers.remove();
+                launcher.setStatusNotice(S.t(R.string.drv_removed));
+            }
+            @Override public String customDriverName() { return customDrivers.getName(); }
             @Override public void copyLog() {
-                String tail = readLogTail100(new File(userDir(), "acbrecomp.log"));
+                String tail = buildDiagnosticHeader() + readLogTail100(new File(userDir(), "acbrecomp.log"));
                 android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                 if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("ACBRecomp log", tail));
                 launcher.setStatusNotice(S.t(R.string.log_copied));
@@ -554,8 +563,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
         try { startActivityForResult(i, REQ_ZIP); } catch (Exception e) { launcher.importFinished(false, S.f(R.string.no_picker, e.getMessage())); }
     }
+    void pickCustomDriver() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        try { startActivityForResult(i, REQ_DRIVER); } catch (Exception e) { launcher.setStatusNotice(S.f(R.string.no_picker, e.getMessage())); }
+    }
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_DRIVER) {
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            final Uri drvUri = data.getData();
+            launcher.setStatusNotice(S.t(R.string.drv_importing));
+            new Thread(() -> {
+                CustomDriverManager.Result r = customDrivers.importUri(drvUri);
+                ui.post(() -> {
+                    launcher.setStatusNotice(r.message);
+                    launcher.refreshPage();
+                });
+            }, "drv-import").start();
+            return;
+        }
         if (req == REQ_MOD_FILE || req == REQ_MOD_FOLDER) {
             if (res == RESULT_OK && data != null && data.getData() != null && modManager != null) {
                 if (req == REQ_MOD_FILE) modManager.handlePickedFileUri(data.getData());
@@ -634,7 +662,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         requestRefreshRate(surfaceHolderSurface());
         if (thermalCapFps > 0) nativeSetMaxFps(thermalCapFps);
         if (!envs.contains(";AC_LANGUAGE=")) nativeSetEnv("AC_LANGUAGE", Launcher.get(prefs, "lang"));
-        if (!envs.contains(";AC_VK_DRIVER=")) nativeSetEnv("AC_VK_DRIVER", Launcher.get(prefs, "driver"));
+        String drvMode = Launcher.get(prefs, "driver");
+        if (!envs.contains(";AC_VK_DRIVER=")) nativeSetEnv("AC_VK_DRIVER", drvMode);
+        if ("custom".equals(drvMode) && customDrivers.hasInstalled()) {
+            if (!envs.contains(";AC_VK_DRIVER_DIR=")) nativeSetEnv("AC_VK_DRIVER_DIR", customDrivers.getDir());
+            if (!envs.contains(";AC_VK_DRIVER_LIB=")) nativeSetEnv("AC_VK_DRIVER_LIB", customDrivers.getLib());
+            if (!envs.contains(";AC_VK_DRIVER_NAME=")) nativeSetEnv("AC_VK_DRIVER_NAME", customDrivers.getName());
+        }
         if (!envs.contains(";AC_RESOLUTION=")) nativeSetEnv("AC_RESOLUTION", Launcher.get(prefs, "res"));
         if (!envs.contains(";AC_GRAPHICS=")) nativeSetEnv("AC_GRAPHICS", Launcher.get(prefs, "gfx"));
         File user = userDir();
@@ -668,6 +702,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             poll();
         }, 300);
+    }
+
+    private String buildDiagnosticHeader() {
+        String ver = "?";
+        long code = 0;
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            ver = pi.versionName;
+            code = pi.getLongVersionCode();
+        } catch (Exception ignored) { }
+        String drvMode = Launcher.get(prefs, "driver");
+        String customInfo = customDrivers.hasInstalled()
+                ? (customDrivers.getName() + " (" + customDrivers.getPath() + ")")
+                : "none";
+        String nativeDrv = "";
+        try { nativeDrv = nativeVulkanDriverSummary(); } catch (Throwable ignored) { }
+        String abi = android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "?";
+        return "=== ACBRecomp Diagnostics ===\n"
+                + "App: " + ver + " (versionCode=" + code + ")\n"
+                + "Device: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                + " (Android " + android.os.Build.VERSION.RELEASE + ", SDK " + android.os.Build.VERSION.SDK_INT + ", ABI " + abi + ")\n"
+                + "Vulkan Driver Config: " + drvMode + " | Custom: " + customInfo + "\n"
+                + "Vulkan Driver Native: " + (nativeDrv != null && !nativeDrv.isEmpty() ? nativeDrv : "(not started)") + "\n"
+                + "=============================\n";
     }
 
     /** OOM-safe reader for the last 100 lines of acbrecomp.log (at most 32 KiB). */

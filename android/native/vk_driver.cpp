@@ -1,13 +1,10 @@
-// Custom Vulkan driver loader via libadrenotools (BSD-2-Clause).
-// On Qualcomm Adreno 6xx/7xx (where proprietary Vulkan 1.1 drivers exhibit severe GMEM
-// binning / depth / tile-duplication artifacts in DXVK 1.9 and lack BC1-3 compression),
-// AC_VK_DRIVER=auto automatically loads the bundled open-source MIT Mesa Turnip driver
-// (libvulkan_turnip.so) from nativeLibraryDir, falling back safely to the system Vulkan
-// driver on Adreno 8xx and non-Qualcomm GPUs.
-//
-// GPU detection uses BOTH /sys/class/kgsl/kgsl-3d0/gpu_model AND a SELinux-safe system
-// libvulkan.so vkGetPhysicalDeviceProperties probe so Auto-Turnip works reliably on
-// Android 13/14+ OEM ROMs (Realme/ColorOS, OnePlus, Xiaomi, Samsung) that block kgsl sysfs.
+// Custom Vulkan driver loader via libadrenotools (BSD-2-Clause) with safe dlopen fallback.
+// Supports:
+//   - AC_VK_DRIVER=custom (+ AC_VK_DRIVER_DIR, AC_VK_DRIVER_LIB, optional AC_VK_DRIVER_NAME)
+//   - AC_VK_DRIVER=turnip (bundled Mesa Turnip libvulkan_turnip.so)
+//   - AC_VK_DRIVER=system (stock Android libvulkan.so)
+//   - AC_VK_DRIVER=auto   (bundled Mesa Turnip on Qualcomm Adreno 6xx, system elsewhere)
+// Any custom/Turnip load or adapter-probe failure falls back safely to System Vulkan.
 #include <android/log.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -16,22 +13,21 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vulkan/vulkan.h>
 #ifdef AC_ADRENOTOOLS
 #include <adrenotools/driver.h>
-#include <vulkan/vulkan.h>
 #endif
 
 extern "C" void dxvkAndroidSetInstanceProcAddr(void* entry);
 
-static char g_vk_summary[256] = "Vulkan driver: system (default)";
+static char g_vk_summary[384] = "Vulkan driver: System (default, path=libvulkan.so)";
 extern "C" const char* acGetVulkanDriverSummary(void) { return g_vk_summary; }
 
-static void setSummary(const char* fmt, const char* a, const char* b = "") {
-    std::snprintf(g_vk_summary, sizeof(g_vk_summary), fmt, a ? a : "", b ? b : "");
+static void setSummary(const char* fmt, const char* a = "", const char* b = "", const char* c = "") {
+    std::snprintf(g_vk_summary, sizeof(g_vk_summary), fmt, a ? a : "", b ? b : "", c ? c : "");
     __android_log_print(ANDROID_LOG_INFO, "ACBRecomp", "%s", g_vk_summary);
 }
 
-#ifdef AC_ADRENOTOOLS
 static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nullptr) {
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipaRaw);
     if (!gipa) return false;
@@ -111,13 +107,9 @@ static std::string querySystemVulkanGpu(uint32_t* outVendorId) {
 }
 
 // Matches Qualcomm Adreno 6xx in both sysfs ("Adreno650") and Vulkan deviceName
-// ("Adreno (TM) 650"). Older stock 6xx drivers only expose Vulkan 1.1/1.2, which DXVK
-// needs Turnip for. Adreno 7xx/8xx stock drivers are Vulkan 1.3 capable and are left
-// alone: the bundled Turnip hangs (VK_ERROR_DEVICE_LOST after a few seconds, one guest
-// thread spinning) on the ACB title screen with an Adreno 730 (Galaxy Tab S8 Ultra,
-// SM-X900), while the stock driver renders the same scene at 20-35 fps.
+// ("Adreno (TM) 650"). Adreno 7xx/8xx stock drivers stay on System in Auto mode.
 static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId) {
-    if (vendorId != 0 && vendorId != 0x5143) return false; // 0x5143 = Qualcomm
+    if (vendorId != 0 && vendorId != 0x5143) return false;
     std::string lower;
     lower.reserve(raw.size());
     for (char c : raw) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
@@ -129,34 +121,74 @@ static bool isTurnipAutoGpu(const std::string& raw, uint32_t vendorId) {
     char series = lower[pos];
     return series == '6';
 }
+
+static void* openCustomVulkanLib(const char* tempDir, const std::string& hooks,
+                                 const std::string& drvDir, const std::string& drvLib,
+                                 const std::string& fullPath, std::string* outLoader) {
+    void* h = nullptr;
+#ifdef AC_ADRENOTOOLS
+    h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
+        tempDir && *tempDir ? tempDir : nullptr, hooks.c_str(), drvDir.c_str(), drvLib.c_str(), nullptr, nullptr);
+    if (h) {
+        if (outLoader) *outLoader = "libadrenotools";
+        return h;
+    }
+#else
+    (void)tempDir;
+    (void)hooks;
+    (void)drvDir;
+    (void)drvLib;
 #endif
+    h = dlopen(fullPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (h && outLoader) *outLoader = "dlopen";
+    return h;
+}
+
+static void* resolveInstanceProcAddr(void* h) {
+    void* fn = dlsym(h, "vkGetInstanceProcAddr");
+    if (!fn) fn = dlsym(h, "vk_icdGetInstanceProcAddr");
+    return fn;
+}
 
 extern "C" void acLoadCustomVulkanDriver(const char* tempDir) {
-#ifdef AC_ADRENOTOOLS
     Dl_info dli{};
-    if (!dladdr(reinterpret_cast<const void*>(&acLoadCustomVulkanDriver), &dli) || !dli.dli_fname) return;
-    std::string hooks(dli.dli_fname);
-    auto slash = hooks.rfind('/');
-    if (slash == std::string::npos) return;
-    hooks.resize(slash + 1);
+    std::string hooks;
+    if (dladdr(reinterpret_cast<const void*>(&acLoadCustomVulkanDriver), &dli) && dli.dli_fname) {
+        hooks = dli.dli_fname;
+        auto slash = hooks.rfind('/');
+        if (slash != std::string::npos) hooks.resize(slash + 1);
+        else hooks.clear();
+    }
 
-    std::string drvDir, drvLib, detectedGpu;
+    const char* mode = std::getenv("AC_VK_DRIVER");
+    if (!mode || !*mode) mode = "auto";
     const char* extDir = std::getenv("AC_VK_DRIVER_DIR");
     const char* extLib = std::getenv("AC_VK_DRIVER_LIB");
-    if (extDir && *extDir && extLib && *extLib) {
-        drvDir = extDir;
-        drvLib = extLib;
-    } else {
-        const char* mode = std::getenv("AC_VK_DRIVER");
-        if (!mode || !*mode) mode = "auto";
-        if (std::strcmp(mode, "system") == 0) {
-            setSummary("Vulkan driver: System (manually selected)", "");
+    const char* extName = std::getenv("AC_VK_DRIVER_NAME");
+
+    if (std::strcmp(mode, "system") == 0) {
+        setSummary("Vulkan driver: System (selected, path=libvulkan.so)");
+        setenv("AC_VSYNC", "1", 0);
+        return;
+    }
+
+    bool isCustom = (std::strcmp(mode, "custom") == 0) ||
+                    (std::strcmp(mode, "turnip") != 0 && extDir && *extDir && extLib && *extLib);
+    std::string drvDir, drvLib, label, detectedGpu;
+
+    if (isCustom) {
+        if (!extDir || !*extDir || !extLib || !*extLib) {
+            setSummary("Vulkan driver: System fallback (custom mode selected but no driver imported)");
             setenv("AC_VSYNC", "1", 0);
             return;
         }
+        drvDir = extDir;
+        drvLib = extLib;
+        label = (extName && *extName) ? extName : drvLib;
+    } else {
         std::string bundled = hooks + "libvulkan_turnip.so";
-        if (access(bundled.c_str(), R_OK) != 0) {
-            setSummary("Vulkan driver: System (no bundled Turnip)", "");
+        if (hooks.empty() || access(bundled.c_str(), R_OK) != 0) {
+            setSummary("Vulkan driver: System (no bundled Turnip, path=libvulkan.so)");
             setenv("AC_VSYNC", "1", 0);
             return;
         }
@@ -164,47 +196,52 @@ extern "C" void acLoadCustomVulkanDriver(const char* tempDir) {
             detectedGpu = "manual";
             drvDir = hooks;
             drvLib = "libvulkan_turnip.so";
+            label = "Mesa Turnip (bundled)";
         } else {
             uint32_t vendorId = 0;
             detectedGpu = readKgslModel();
-            if (detectedGpu.empty()) {
-                detectedGpu = querySystemVulkanGpu(&vendorId);
-            }
+            if (detectedGpu.empty()) detectedGpu = querySystemVulkanGpu(&vendorId);
             if (!isTurnipAutoGpu(detectedGpu, vendorId)) {
-                setSummary("Vulkan driver: System (auto, gpu='%s')", detectedGpu.c_str());
+                setSummary("Vulkan driver: System (auto, gpu='%s', path=libvulkan.so)", detectedGpu.c_str());
                 setenv("AC_VSYNC", "1", 0);
                 return;
             }
-            __android_log_print(ANDROID_LOG_INFO, "ACBRecomp",
-                "Vulkan driver: auto-selecting bundled Mesa Turnip for '%s'", detectedGpu.c_str());
             drvDir = hooks;
             drvLib = "libvulkan_turnip.so";
+            label = "Mesa Turnip (bundled, auto)";
         }
     }
 
     if (!drvDir.empty() && drvDir.back() != '/') drvDir += '/';
-    void* h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
-        tempDir && *tempDir ? tempDir : nullptr, hooks.c_str(), drvDir.c_str(), drvLib.c_str(), nullptr, nullptr);
+    std::string fullPath = drvDir + drvLib;
+    if (access(fullPath.c_str(), R_OK) != 0) {
+        setSummary("Vulkan driver: System fallback (driver file missing: %s)", fullPath.c_str());
+        setenv("AC_VSYNC", "1", 0);
+        return;
+    }
+
+    std::string loader;
+    void* h = openCustomVulkanLib(tempDir, hooks, drvDir, drvLib, fullPath, &loader);
     if (h) {
-        void* fn = dlsym(h, "vkGetInstanceProcAddr");
-        std::string turnipName;
-        if (fn && probeVulkanDriverHasAdapter(fn, &turnipName)) {
+        void* fn = resolveInstanceProcAddr(h);
+        std::string adapterName;
+        if (fn && probeVulkanDriverHasAdapter(fn, &adapterName)) {
             dxvkAndroidSetInstanceProcAddr(fn);
-            // Mesa Turnip presents cleanly via MAILBOX without the stock Qualcomm Adreno 830
-            // checkerboard bug, avoiding FIFO half-rate quantization (20/30 fps drops).
             setenv("AC_VSYNC", "0", 0);
-            setSummary("Vulkan driver: Mesa Turnip ('%s', detected='%s')",
-                turnipName.empty() ? drvLib.c_str() : turnipName.c_str(), detectedGpu.c_str());
+            setSummary("Vulkan driver: %s (adapter='%s', path='%s')",
+                label.c_str(),
+                adapterName.empty() ? drvLib.c_str() : adapterName.c_str(),
+                fullPath.c_str());
         } else {
             dlclose(h);
             setenv("AC_VSYNC", "1", 0);
-            setSummary("Vulkan driver: System fallback (Turnip 0 adapters for '%s')", detectedGpu.c_str());
+            setSummary("Vulkan driver: System fallback (%s yielded 0 adapters, path='%s')",
+                label.c_str(), fullPath.c_str());
         }
     } else {
+        const char* err = dlerror();
         setenv("AC_VSYNC", "1", 0);
-        setSummary("Vulkan driver: System fallback (Turnip load failed for '%s')", detectedGpu.c_str());
+        setSummary("Vulkan driver: System fallback (%s load failed: %s, path='%s')",
+            label.c_str(), err ? err : "unknown", fullPath.c_str());
     }
-#else
-    (void)tempDir;
-#endif
 }
