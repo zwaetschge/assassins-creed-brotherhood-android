@@ -8,20 +8,17 @@
 name: Build Lazy JIT APK (Clean-Room)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Also publish/update a GitHub Release tag with the clean-room Lazy APK'
+        description: 'Create a NEW GitHub Release tag (never overwrites existing canonical releases)'
         type: boolean
         required: false
         default: false
       release_tag:
-        description: 'Release tag name when publish_release=true (e.g. v0.1.12-lazy)'
+        description: 'New release tag name when publish_release=true (e.g. v0.1.15-lazy)'
         required: false
-        default: 'v0.1.12-lazy'
+        default: ''
 
 permissions:
   contents: write
@@ -58,22 +55,18 @@ jobs:
             out/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publish Clean-Room Lazy JIT Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+      - name: Publish Clean-Room Lazy JIT Release (manual new tag only)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' && github.event.inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG="${{ github.event.inputs.release_tag || 'v0.1.12-lazy' }}"
+          TAG="${{ github.event.inputs.release_tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "ERROR: Release $TAG already exists. Refusing to overwrite a canonically signed release from CI."
+            exit 1
           fi
           APK=$(ls out/AssassinsCreedBrotherhood-Android-*-lazy.apk | head -n 1)
           NOTES="Clean-room **Lazy JIT Edition** (~12 MB, zero copyrighted game files, no PC build required). Install on ARM64 Android, import your legally owned **PC Steam Assassin's Creed: Brotherhood** folder or ZIP in the launcher, and play — SteamStub 3.1 decrypts transparently in memory and x86 code from \`ACBSP.exe\` and \`binkw32.dll\` compiles on-device via Cranelift ARM64 JIT (\`acjit-v4\`) into a persistent cache."
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" out/SHA256SUMS.txt --clobber
-          else
-            gh release create "$TAG" "$APK" out/SHA256SUMS.txt \
-              --title "Assassin's Creed: Brotherhood Android — Lazy JIT ($TAG)" \
-              --notes "$NOTES"
-          fi
+          gh release create "$TAG" "$APK" out/SHA256SUMS.txt \
+            --title "Assassin's Creed: Brotherhood Android — Lazy JIT ($TAG)" \
+            --notes "$NOTES"
